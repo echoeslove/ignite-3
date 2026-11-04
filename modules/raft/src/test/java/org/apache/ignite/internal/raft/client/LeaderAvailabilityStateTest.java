@@ -19,11 +19,14 @@ package org.apache.ignite.internal.raft.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -37,6 +40,55 @@ import org.junit.jupiter.api.Test;
  * Tests for {@link LeaderAvailabilityState} state machine.
  */
 public class LeaderAvailabilityStateTest extends BaseIgniteAbstractTest {
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void resetDoesNotExposeOldCompletionToNewWaiters() throws Exception {
+        LeaderAvailabilityState state = new LeaderAvailabilityState();
+        CountDownLatch completing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<Long> old = new CompletableFuture<>() {
+            @Override public boolean complete(Long term) {
+                completing.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return super.complete(term);
+            }
+        };
+        Field field = LeaderAvailabilityState.class.getDeclaredField("waiters");
+        field.setAccessible(true);
+        ((Set<CompletableFuture<Long>>) field.get(state)).add(old);
+        CompletableFuture<Void> notification = CompletableFuture.runAsync(() ->
+                state.updateKnownLeaderAndTerm(new Peer("old"), 1));
+        try {
+            assertTrue(completing.await(3, TimeUnit.SECONDS));
+            state.resetLeaderState();
+            CompletableFuture<Long> fresh = state.awaitLeader();
+            release.countDown();
+            notification.get(3, TimeUnit.SECONDS);
+            assertEquals(1L, old.join());
+            assertFalse(fresh.isDone());
+            state.updateKnownLeaderAndTerm(new Peer("new"), 2);
+            assertEquals(2L, fresh.get(3, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void resetRetainsExistingWaitersUntilStop() {
+        LeaderAvailabilityState state = new LeaderAvailabilityState();
+        CompletableFuture<Long> before = state.awaitLeader();
+        state.resetLeaderState();
+        CompletableFuture<Long> after = state.awaitLeader();
+        RuntimeException stopped = new RuntimeException("stopping");
+        state.stop(stopped);
+        assertSame(stopped, assertThrows(CompletionException.class, before::join).getCause());
+        assertSame(stopped, assertThrows(CompletionException.class, after::join).getCause());
+    }
 
     /**
      * Initial state should be {@link State#WAITING_FOR_LEADER} with term -1.
@@ -302,17 +354,19 @@ public class LeaderAvailabilityStateTest extends BaseIgniteAbstractTest {
     }
 
     /**
-     * {@link LeaderAvailabilityState#awaitLeader()} returns same future for multiple calls when waiting.
+     * {@link LeaderAvailabilityState#awaitLeader()} returns independent futures for callers waiting on the same state.
      */
     @Test
-    void testAwaitLeaderReturnsSameFuture() {
+    void testAwaitLeaderReturnsIndependentFutures() {
         LeaderAvailabilityState state = new LeaderAvailabilityState();
 
         CompletableFuture<Long> future1 = state.awaitLeader();
         CompletableFuture<Long> future2 = state.awaitLeader();
 
-        // Should return the same future instance when in WAITING_FOR_LEADER state
-        assertSame(future1, future2, "Should return same future instance when waiting");
+        // Completing one registration must not affect another caller.
+        assertNotSame(future1, future2);
+        future1.cancel(false);
+        assertFalse(future2.isDone());
     }
 
     /** Stop completes multiple waiters exceptionally. */
@@ -321,7 +375,7 @@ public class LeaderAvailabilityStateTest extends BaseIgniteAbstractTest {
         LeaderAvailabilityState state = new LeaderAvailabilityState();
         RuntimeException testException = new RuntimeException("Test shutdown");
 
-        // All waiters share the same future
+        // Each caller owns an independent registration
         CompletableFuture<Long> waiter1 = state.awaitLeader();
         CompletableFuture<Long> waiter2 = state.awaitLeader();
         CompletableFuture<Long> waiter3 = state.awaitLeader();

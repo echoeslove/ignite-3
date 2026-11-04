@@ -45,6 +45,7 @@ dependencies {
     implementation project(':ignite-sql-engine-api')
     implementation project(':ignite-system-view-api')
     implementation project(':ignite-partition-replicator')
+    implementation project(':ignite-placement-driver')
     implementation project(':ignite-system-disaster-recovery')
     implementation project(':ignite-configuration-storage')
     implementation libs.jetbrains.annotations

@@ -17,6 +17,8 @@
 
 package org.apache.ignite.internal.raft.client;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.apache.ignite.internal.logger.IgniteLogger;
 import org.apache.ignite.internal.logger.Loggers;
@@ -70,8 +72,8 @@ class LeaderAvailabilityState {
     /** Current leader peer. Guarded by {@code mutex}. */
     private @Nullable Peer leader;
 
-    /** Future that waiters block on. Guarded by {@code mutex}. */
-    private CompletableFuture<Long> waiters = new CompletableFuture<>();
+    /** Independent pending callers. Guarded by {@code mutex}. */
+    private final Set<CompletableFuture<Long>> waiters = new HashSet<>();
 
     /** Whether the state machine has been stopped. Guarded by {@code mutex}. */
     private boolean stopped = false;
@@ -96,7 +98,14 @@ class LeaderAvailabilityState {
             if (currentState == State.LEADER_AVAILABLE) {
                 return CompletableFuture.completedFuture(currentTerm);
             }
-            return waiters;
+            CompletableFuture<Long> waiter = new CompletableFuture<>();
+            waiters.add(waiter);
+            waiter.whenComplete((term, error) -> {
+                synchronized (mutex) {
+                    waiters.remove(waiter);
+                }
+            });
+            return waiter;
         }
     }
 
@@ -122,7 +131,7 @@ class LeaderAvailabilityState {
             throw new IllegalArgumentException("Term must be non-negative: " + term);
         }
 
-        CompletableFuture<Long> futureToComplete = null;
+        Set<CompletableFuture<Long>> futuresToComplete = Set.of();
 
         synchronized (mutex) {
             if (stopped) {
@@ -144,7 +153,8 @@ class LeaderAvailabilityState {
 
             if (leader != null && currentState == State.WAITING_FOR_LEADER) {
                 currentState = State.LEADER_AVAILABLE;
-                futureToComplete = waiters;
+                futuresToComplete = Set.copyOf(waiters);
+                waiters.clear();
             }
 
             LOG.debug("Leader updated [leader={}, term={}, previousTerm={}, stateChange={}->{}]",
@@ -152,8 +162,8 @@ class LeaderAvailabilityState {
         }
 
         // Complete outside the lock to avoid potential deadlocks with future callbacks.
-        if (futureToComplete != null) {
-            futureToComplete.complete(term);
+        for (CompletableFuture<Long> waiter : futuresToComplete) {
+            waiter.complete(term);
         }
 
         return true;
@@ -210,7 +220,7 @@ class LeaderAvailabilityState {
             leader = null;
             currentTerm = -1;
             currentState = State.WAITING_FOR_LEADER;
-            waiters = new CompletableFuture<>();
+            // Keep registered callers; only a new leader notification or their own deadline ends the wait.
 
             LOG.debug("Leader state reset [previousTerm={}, stateChange={}->{}]",
                     previousTerm, previousState, currentState);
@@ -241,7 +251,6 @@ class LeaderAvailabilityState {
                 State previousState = currentState;
 
                 currentState = State.WAITING_FOR_LEADER;
-                waiters = new CompletableFuture<>();
 
                 LOG.debug("Group unavailable [term={}, stateChange={}->{}]",
                         termWhenDetected, previousState, currentState);
@@ -298,7 +307,7 @@ class LeaderAvailabilityState {
      * @param exception The exception to complete waiters with.
      */
     void stop(Throwable exception) {
-        CompletableFuture<Long> futureToCancel;
+        Set<CompletableFuture<Long>> futuresToCancel;
 
         synchronized (mutex) {
             if (stopped) {
@@ -307,10 +316,13 @@ class LeaderAvailabilityState {
 
             stopped = true;
             stopException = exception;
-            futureToCancel = waiters;
+            futuresToCancel = Set.copyOf(waiters);
+            waiters.clear();
         }
 
         // Complete outside the lock to avoid potential deadlocks.
-        futureToCancel.completeExceptionally(exception);
+        for (CompletableFuture<Long> waiter : futuresToCancel) {
+            waiter.completeExceptionally(exception);
+        }
     }
 }

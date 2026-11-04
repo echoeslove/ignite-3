@@ -399,8 +399,11 @@ class RaftCommandExecutor {
         }
         long remainingTime = deadline - Utils.monotonicMs();
         if (remainingTime <= 0) {
-            return CompletableFuture.failedFuture(new TimeoutException());
+            TimeoutException error = new TimeoutException();
+            future.completeExceptionally(error);
+            return CompletableFuture.failedFuture(error);
         }
+        // awaitLeader returns a private registration; its completion also removes it from the state machine.
         return future.orTimeout(remainingTime, TimeUnit.MILLISECONDS);
     }
 

@@ -299,6 +299,11 @@ public class PlacementDriverManager implements IgniteComponent {
         return leaseUpdater.active();
     }
 
+    /** Submits an on-demand primary balancing batch on this node's active actor. */
+    public CompletableFuture<Integer> balanceLeases() {
+        return inBusyLock(busyLock, leaseUpdater::balanceLeases);
+    }
+
     /** Returns placement driver service. */
     public PlacementDriver placementDriver() {
         return placementDriver;

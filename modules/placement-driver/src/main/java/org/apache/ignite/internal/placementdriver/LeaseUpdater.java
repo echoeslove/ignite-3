@@ -20,6 +20,7 @@ package org.apache.ignite.internal.placementdriver;
 import static java.util.Objects.hash;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.apache.ignite.internal.hlc.HybridTimestamp.NULL_HYBRID_TIMESTAMP;
 import static org.apache.ignite.internal.metastorage.dsl.Conditions.notExists;
 import static org.apache.ignite.internal.metastorage.dsl.Conditions.or;
@@ -98,6 +99,8 @@ public class LeaseUpdater {
     private final IgniteSpinBusyLock stateChangingLock = new IgniteSpinBusyLock();
 
     private final AtomicBoolean active = new AtomicBoolean();
+
+    private final AtomicBoolean balanceInProgress = new AtomicBoolean();
 
     /** Cluster service. */
     private final ClusterService clusterService;
@@ -242,6 +245,52 @@ public class LeaseUpdater {
 
         } finally {
             stateChangingLock.unblock();
+        }
+    }
+
+    /**
+     * Submits one CAS-protected batch of denied renewals on the active actor.
+     * The result counts submitted moves, not completed primary transfers.
+     */
+    CompletableFuture<Integer> balanceLeases() {
+        if (!stateChangingLock.enterBusy()) {
+            return failedFuture(new IllegalStateException("Placement driver is changing role"));
+        }
+        boolean submitted = false;
+        boolean claimed = false;
+        try {
+            if (!active() || !balanceInProgress.compareAndSet(false, true)) {
+                return failedFuture(new IllegalStateException("Use the active placement driver; another balance may be in progress"));
+            }
+            claimed = true;
+            Leases current = leaseTracker.leasesCurrent();
+            Map<ReplicationGroupId, String> moves = LeaseBalancer.plan(
+                    current.leaseByGroupId(), Map.copyOf(assignmentsTracker.stableAssignments()),
+                    Set.copyOf(assignmentsTracker.pendingAssignments().keySet()), topologyTracker::nodeByConsistentId, clockService.now());
+            if (moves.isEmpty()) {
+                return completedFuture(0);
+            }
+            List<Lease> leases = new ArrayList<>();
+            current.leaseByGroupId().forEach((group, lease) -> leases.add(
+                    moves.containsKey(group) ? lease.denyLease(moves.get(group)) : lease));
+            CompletableFuture<Integer> operation = msManager.invoke(
+                    value(PLACEMENTDRIVER_LEASES_KEY).eq(current.leasesBytes()),
+                    put(PLACEMENTDRIVER_LEASES_KEY, new LeaseBatch(leases).bytes()), noop()
+            ).thenApply(success -> {
+                if (!success) {
+                    throw new IllegalStateException("Leases changed concurrently; observe the current distribution before retrying");
+                }
+                return moves.size();
+            });
+            operation.whenComplete((result, error) -> balanceInProgress.set(false));
+            submitted = true;
+            // HTTP cancellation must not cancel cleanup or release ownership before the CAS result is known.
+            return operation.copy();
+        } finally {
+            if (claimed && !submitted) {
+                balanceInProgress.set(false);
+            }
+            stateChangingLock.leaveBusy();
         }
     }
 

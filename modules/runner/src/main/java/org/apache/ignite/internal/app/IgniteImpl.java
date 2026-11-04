@@ -226,6 +226,7 @@ import org.apache.ignite.internal.rest.configuration.PresentationsFactory;
 import org.apache.ignite.internal.rest.configuration.RestConfiguration;
 import org.apache.ignite.internal.rest.configuration.RestExtensionConfiguration;
 import org.apache.ignite.internal.rest.deployment.CodeDeploymentRestFactory;
+import org.apache.ignite.internal.rest.distribution.DistributionRestFactory;
 import org.apache.ignite.internal.rest.metrics.MetricRestFactory;
 import org.apache.ignite.internal.rest.node.NodeManagementRestFactory;
 import org.apache.ignite.internal.rest.node.NodePropertiesFactory;
@@ -1460,6 +1461,7 @@ public class IgniteImpl implements Ignite {
                         disasterRecoveryFactory,
                         systemDisasterRecoveryFactory,
                         sqlQueryRestFactory,
+                        () -> new DistributionRestFactory(placementDriverMgr),
                         nodePropertiesRestFactory
                 ),
                 restManager,
