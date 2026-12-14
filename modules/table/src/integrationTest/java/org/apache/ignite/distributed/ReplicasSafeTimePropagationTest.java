@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -379,6 +380,10 @@ public class ReplicasSafeTimePropagationTest extends IgniteAbstractTest {
 
             ClockService clockService = mock(ClockService.class);
             when(clockService.current()).thenReturn(clock.current());
+            when(clockService.updateClock(any(), anyBoolean())).thenAnswer(invocation -> {
+                HybridTimestamp requestTime = invocation.getArgument(0);
+                return clock.update(requestTime);
+            });
 
             this.raftClient = raftManager.startRaftGroupNode(
                     new RaftNodeId(GROUP_ID, new Peer(nodeName)),

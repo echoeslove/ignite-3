@@ -29,6 +29,7 @@ import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.Answers.RETURNS_DEEP_STUBS;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.lenient;
@@ -163,6 +164,12 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
     }
 
     private ZonePartitionRaftListener createListener() {
+        HybridClock clock = mock(HybridClock.class);
+        ClockService clockService = mock(ClockService.class);
+        lenient().when(clockService.updateClock(any(), anyBoolean())).thenAnswer(invocation -> {
+            HybridTimestamp requestTime = invocation.getArgument(0);
+            return clock.update(requestTime);
+        });
         return new ZonePartitionRaftListener(
                 new ZonePartitionId(ZONE_ID, PARTITION_ID),
                 txStatePartitionStorage,
@@ -170,7 +177,8 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
                 safeTimeTracker,
                 storageIndexTracker,
                 outgoingSnapshotsManager,
-                executor
+                executor,
+                clockService
         );
     }
 
@@ -722,6 +730,10 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
 
         ClockService clockService = mock(ClockService.class);
         lenient().when(clockService.current()).thenReturn(clock.current());
+        lenient().when(clockService.updateClock(any(), anyBoolean())).thenAnswer(invocation -> {
+            HybridTimestamp requestTime = invocation.getArgument(0);
+            return clock.update(requestTime);
+        });
 
         return new PartitionListener(
                 txManager,

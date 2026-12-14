@@ -50,6 +50,7 @@ import org.apache.ignite.internal.configuration.testframework.InjectConfiguratio
 import org.apache.ignite.internal.hlc.HybridClock;
 import org.apache.ignite.internal.hlc.HybridClockImpl;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
+import org.apache.ignite.internal.hlc.TestClockService;
 import org.apache.ignite.internal.manager.ComponentContext;
 import org.apache.ignite.internal.network.ClusterService;
 import org.apache.ignite.internal.network.DefaultMessagingService;
@@ -333,7 +334,8 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
 
             ZonePartitionRaftListener listener = new ZonePartitionRaftListener(
                     GROUP_ID, new TestTxStatePartitionStorage(), mock(TxManager.class), safeTime,
-                    appliedIndex, mock(PartitionsSnapshots.class, RETURNS_DEEP_STUBS), Runnable::run
+                    appliedIndex, mock(PartitionsSnapshots.class, RETURNS_DEEP_STUBS), Runnable::run,
+                    new TestClockService(clock)
             ) {
                 @Override
                 public void onWrite(Iterator<CommandClosure<WriteCommand>> iterator) {
