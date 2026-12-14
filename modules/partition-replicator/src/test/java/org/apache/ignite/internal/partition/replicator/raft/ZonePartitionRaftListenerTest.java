@@ -26,6 +26,7 @@ import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFu
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.Answers.RETURNS_DEEP_STUBS;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -152,6 +153,8 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
 
     private final SafeTimeValuesTracker safeTimeTracker = new SafeTimeValuesTracker(HybridTimestamp.MIN_VALUE);
 
+    private final PendingComparableValuesTracker<Long, Void> storageIndexTracker = new PendingComparableValuesTracker<>(0L);
+
     private final HybridClock clock = new HybridClockImpl();
 
     @BeforeEach
@@ -165,7 +168,7 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
                 txStatePartitionStorage,
                 txManager,
                 safeTimeTracker,
-                new PendingComparableValuesTracker<>(0L),
+                storageIndexTracker,
                 outgoingSnapshotsManager,
                 executor
         );
@@ -636,6 +639,43 @@ class ZonePartitionRaftListenerTest extends BaseIgniteAbstractTest {
         assertThat(txStatePartitionStorage.lastAppliedTerm(), is(2L));
         assertThat(tableProcessor.lastAppliedIndex(), is(0L));
         assertThat(listener.currentSafeTime(), is(safeTime));
+    }
+
+    @Test
+    void legacyIdleSyncAfterLeaderChangeAdvancesAppliedIndexWithoutMovingSafeTimeBack() {
+        var tableProcessor = new TestRaftTableProcessor();
+        listener.addTableProcessor(TABLE_ID, tableProcessor);
+
+        HybridTimestamp termFiveTime = new HybridTimestamp(1_121, 4);
+        HybridTimestamp termSixTime = new HybridTimestamp(1_000, 8);
+        HybridTimestamp laterTime = new HybridTimestamp(1_122, 0);
+        CompletableFuture<Void> laterRead = safeTimeTracker.waitFor(laterTime);
+
+        listener.onWrite(List.of(syncCommandClosure(253, 5, termFiveTime)).iterator());
+        listener.onConfigurationCommitted(new RaftGroupConfiguration(254, 6, List.of("peer"), List.of(), null, null), 254, 6);
+        listener.onWrite(List.of(syncCommandClosure(255, 6, termSixTime)).iterator());
+
+        assertThat(txStatePartitionStorage.lastAppliedIndex(), is(255L));
+        assertThat(txStatePartitionStorage.lastAppliedTerm(), is(6L));
+        assertThat(storageIndexTracker.current(), is(255L));
+        assertThat(tableProcessor.lastAppliedIndex(), is(254L));
+        assertThat(listener.currentSafeTime(), is(termFiveTime));
+        assertFalse(laterRead.isDone());
+
+        listener.onWrite(List.of(syncCommandClosure(256, 6, laterTime)).iterator());
+
+        assertThat(storageIndexTracker.current(), is(256L));
+        assertThat(listener.currentSafeTime(), is(laterTime));
+        assertThat(laterRead, willCompleteSuccessfully());
+    }
+
+    private static CommandClosure<WriteCommand> syncCommandClosure(long index, long term, HybridTimestamp safeTime) {
+        SafeTimeSyncCommand command = REPLICA_MESSAGES_FACTORY.safeTimeSyncCommand()
+                .initiatorTime(safeTime)
+                .safeTime(safeTime)
+                .build();
+
+        return writeCommandClosure(index, term, command, null, safeTime);
     }
 
     private CommandClosure<WriteCommand> writeCommandClosure(

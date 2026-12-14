@@ -22,6 +22,11 @@ publishing {
   publications {
     maven(MavenPublication) {
       from components.java
+      // The thin client decodes errors using API fields that must share the patched publication version.
+      if (project.name in ['ignite-api', 'ignite-client', 'ignite-client-common']
+              && providers.gradleProperty('thinClientPublicationVersion').isPresent()) {
+        version = providers.gradleProperty('thinClientPublicationVersion').get()
+      }
     }
   }
 }

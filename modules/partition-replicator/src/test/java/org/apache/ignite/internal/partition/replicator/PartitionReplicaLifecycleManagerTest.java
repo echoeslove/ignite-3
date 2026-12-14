@@ -49,6 +49,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
@@ -105,6 +106,7 @@ import org.apache.ignite.internal.raft.client.TopologyAwareRaftGroupServiceFacto
 import org.apache.ignite.internal.raft.server.RaftGroupOptions;
 import org.apache.ignite.internal.raft.storage.impl.LogStorageFactoryCreator;
 import org.apache.ignite.internal.replicator.ReplicaManager;
+import org.apache.ignite.internal.replicator.ReplicaService;
 import org.apache.ignite.internal.replicator.ZonePartitionId;
 import org.apache.ignite.internal.schema.SchemaManager;
 import org.apache.ignite.internal.schema.SchemaSyncService;
@@ -293,6 +295,7 @@ class PartitionReplicaLifecycleManagerTest extends BaseIgniteAbstractTest {
                 executorService,
                 scheduledExecutorService,
                 executorService,
+                Runnable::run,
                 clockService,
                 placementDriver,
                 schemaSyncService,
@@ -300,7 +303,9 @@ class PartitionReplicaLifecycleManagerTest extends BaseIgniteAbstractTest {
                 txManager,
                 schemaManager,
                 dataStorageManager,
-                zoneResourcesManager
+                zoneResourcesManager,
+                clusterService.messagingService(),
+                mock(ReplicaService.class)
         );
 
         var componentContext = new ComponentContext();
@@ -519,5 +524,17 @@ class PartitionReplicaLifecycleManagerTest extends BaseIgniteAbstractTest {
 
     @Retention(RUNTIME)
     private @interface ManagerIsStoppedByTest {
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void stateResolverRegistersForTablePartitionMode() throws Exception {
+        var resolver = partitionReplicaLifecycleManager.transactionStateResolver();
+        var field = resolver.getClass().getDeclaredField("messagingService");
+        field.setAccessible(true);
+        var messaging = (org.apache.ignite.internal.network.MessagingService) field.get(resolver);
+        org.mockito.Mockito.verify(messaging, org.mockito.Mockito.atLeastOnce()).addMessageHandler(
+                org.mockito.ArgumentMatchers.eq(org.apache.ignite.internal.tx.message.TxMessageGroup.class),
+                org.mockito.ArgumentMatchers.any());
     }
 }

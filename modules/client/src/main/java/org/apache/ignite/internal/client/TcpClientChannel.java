@@ -24,6 +24,7 @@ import static org.apache.ignite.internal.util.ExceptionUtils.sneakyThrow;
 import static org.apache.ignite.internal.util.FastTimestamps.coarseCurrentTimeMillis;
 import static org.apache.ignite.lang.ErrorGroups.Client.CONNECTION_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Client.PROTOCOL_ERR;
+import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_KILLED_ERR;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -93,7 +94,8 @@ class TcpClientChannel implements ClientChannel, ClientMessageHandler, ClientCon
             ProtocolBitmaskFeature.TX_PIGGYBACK,
             ProtocolBitmaskFeature.TX_ALLOW_NOOP_ENLIST,
             ProtocolBitmaskFeature.SQL_PARTITION_AWARENESS,
-            ProtocolBitmaskFeature.SQL_DIRECT_TX_MAPPING
+            ProtocolBitmaskFeature.SQL_DIRECT_TX_MAPPING,
+            ProtocolBitmaskFeature.TX_COLOCATED_TABLE_ENLISTMENT
     ));
 
     /** Minimum supported heartbeat interval. */
@@ -575,6 +577,7 @@ class TcpClientChannel implements ClientChannel, ClientMessageHandler, ClientCon
         IgniteException causeWithStackTrace = unpacker.tryUnpackNil() ? null : new IgniteException(traceId, code, unpacker.unpackString());
 
         int extSize = unpacker.tryUnpackNil() ? 0 : unpacker.unpackInt();
+        boolean retriable = false;
         int expectedSchemaVersion = -1;
         long[] sqlUpdateCounters = null;
 
@@ -585,6 +588,8 @@ class TcpClientChannel implements ClientChannel, ClientMessageHandler, ClientCon
                 expectedSchemaVersion = unpacker.unpackInt();
             } else if (key.equals(ErrorExtensions.SQL_UPDATE_COUNTERS)) {
                 sqlUpdateCounters = unpacker.unpackLongArray();
+            } else if (key.equals(ErrorExtensions.FLAGS)) {
+                retriable = (unpacker.unpackInt() & 1) != 0;
             } else {
                 // Unknown extension - ignore.
                 unpacker.skipValues(1);
@@ -603,6 +608,11 @@ class TcpClientChannel implements ClientChannel, ClientMessageHandler, ClientCon
         if (sqlUpdateCounters != null) {
             errMsg = errMsg != null ? errMsg : "SQL batch execution error";
             return new SqlBatchException(traceId, code, sqlUpdateCounters, errMsg, causeWithStackTrace);
+        }
+
+        // Keep compatibility with 3.1 servers that do not send retry flags.
+        if (retriable || code == TX_KILLED_ERR) {
+            causeWithStackTrace = new ClientRetriableTransactionException(code, causeWithStackTrace);
         }
 
         try {

@@ -122,4 +122,28 @@ public class TxMessageGroup {
      * Message type for {@link TableWriteIntentSwitchReplicaRequest}.
      */
     public static final short TABLE_WRITE_INTENT_SWITCH_REQUEST = 21;
+
+    /**
+     * Message type for {@link TxStatePrimaryReplicaRequest}.
+     */
+    public static final short TX_STATE_PRIMARY_REPLICA_REQUEST = 22;
+
+    /**
+     * Message type for {@link RowIdMessage}.
+     */
+    public static final short ROW_ID_MESSAGE = 23;
+
+    /** Message type for {@link TxStateMetaUnknownMessage}. */
+    public static final short TX_STATE_META_UNKNOWN_MESSAGE = 24;
+
+    /**
+     * Message type for {@link TxKillMessage}.
+     */
+    public static final short TX_KILL_MESSAGE = 25;
+
+    /** Message type for {@link TxStateCommitPartitionRequestV2}. */
+    public static final short TX_STATE_COMMIT_PARTITION_REQUEST_V2 = 26;
+
+    /** Message type for {@link TxStateCoordinatorRequestV2}. */
+    public static final short TX_STATE_COORDINATOR_REQUEST_V2 = 27;
 }

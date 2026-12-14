@@ -17,7 +17,10 @@
 
 package org.apache.ignite.internal.tx.impl;
 
+import static java.util.Objects.requireNonNull;
+import static org.apache.ignite.internal.lang.IgniteSystemProperties.getBoolean;
 import static org.apache.ignite.internal.replicator.message.ReplicaMessageUtils.toReplicationGroupIdMessage;
+import static org.apache.ignite.internal.replicator.message.ReplicaMessageUtils.toReplicationGroupIdMessageNullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -28,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import org.apache.ignite.internal.hlc.ClockService;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
+import org.apache.ignite.internal.network.InternalClusterNode;
 import org.apache.ignite.internal.network.MessagingService;
 import org.apache.ignite.internal.network.NetworkMessage;
 import org.apache.ignite.internal.replicator.ReplicaService;
@@ -38,9 +42,15 @@ import org.apache.ignite.internal.replicator.message.ReplicationGroupIdMessage;
 import org.apache.ignite.internal.tx.PartitionEnlistment;
 import org.apache.ignite.internal.tx.TransactionMeta;
 import org.apache.ignite.internal.tx.TransactionResult;
+import org.apache.ignite.internal.tx.TxState;
+import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.message.EnlistedPartitionGroupMessage;
 import org.apache.ignite.internal.tx.message.PartitionEnlistmentMessage;
+import org.apache.ignite.internal.tx.message.RowIdMessage;
+import org.apache.ignite.internal.tx.message.TxKillMessage;
 import org.apache.ignite.internal.tx.message.TxMessagesFactory;
+import org.apache.ignite.internal.tx.message.TxStateCommitPartitionRequest;
+import org.apache.ignite.internal.tx.message.TxStateCoordinatorRequest;
 import org.apache.ignite.internal.tx.message.TxStateResponse;
 import org.apache.ignite.internal.tx.message.WriteIntentSwitchReplicatedInfo;
 import org.jetbrains.annotations.Nullable;
@@ -49,6 +59,9 @@ import org.jetbrains.annotations.Nullable;
  * This class is responsible for interacting with the messaging layer. Sends transaction messages.
  */
 public class TxMessageSender {
+    /** Enable extended transaction-state RPCs only after all nodes support the new message types. */
+    public static final String TX_STATE_RESOLUTION_V2_ENABLED = "IGNITE_TX_STATE_RESOLUTION_V2_ENABLED";
+
     private static final int RPC_TIMEOUT_MILLIS = 60 * 1000;
 
     /** Tx messages factory. */
@@ -63,7 +76,10 @@ public class TxMessageSender {
     /** Replica service. */
     private final ReplicaService replicaService;
 
+    /** Clock service. */
     private final ClockService clockService;
+
+    private final boolean txStateResolutionV2Enabled = getBoolean(TX_STATE_RESOLUTION_V2_ENABLED, false);
 
     /**
      * Constructor.
@@ -182,53 +198,106 @@ public class TxMessageSender {
     /**
      * Send TxStateCommitPartitionRequest.
      *
+     * @param p Transaction state resolution parameters.
      * @param primaryConsistentId Node id to send the request to.
-     * @param txId Transaction id.
-     * @param commitGrpId Partition to store a transaction state.
      * @param consistencyToken Enlistment consistency token.
      * @return Completable future of {@link TransactionMeta}.
      */
     public CompletableFuture<TransactionMeta> resolveTxStateFromCommitPartition(
+            TxStateResolutionParameters p,
             String primaryConsistentId,
-            UUID txId,
-            ReplicationGroupId commitGrpId,
             Long consistencyToken
     ) {
-        return replicaService.invoke(
-                primaryConsistentId,
-                TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
-                        .groupId(toReplicationGroupIdMessage(REPLICA_MESSAGES_FACTORY, commitGrpId))
-                        .txId(txId)
+        ReplicationGroupIdMessage groupId = toReplicationGroupIdMessage(REPLICA_MESSAGES_FACTORY, p.commitGroupId());
+
+        TxStateCommitPartitionRequest request = txStateResolutionV2Enabled
+                ? TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
+                        .groupId(groupId)
+                        .txId(p.txId())
+                        .tableId(p.tableId())
+                        .readTimestamp(p.readTimestamp())
                         .enlistmentConsistencyToken(consistencyToken)
+                        .senderCurrentConsistencyToken(p.senderCurrentConsistencyToken())
+                        .senderGroupId(toReplicationGroupIdMessageNullable(REPLICA_MESSAGES_FACTORY, p.senderGroupId()))
+                        .rowId(p.rowIdMessage(TX_MESSAGES_FACTORY))
+                        .newestCommitTimestamp(p.newestCommitTimestamp())
                         .build()
-        );
+                : TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+                        .groupId(groupId)
+                        .txId(p.txId())
+                        .enlistmentConsistencyToken(consistencyToken)
+                        .build();
+
+        CompletableFuture<TransactionMeta> result = replicaService.invoke(primaryConsistentId, request);
+
+        // Old commit partitions can reply without metadata when they do not know the transaction outcome.
+        return txStateResolutionV2Enabled
+                ? result
+                : result.thenApply(meta -> meta == null ? TxStateMeta.builder(TxState.PENDING).build() : meta);
     }
 
     /**
      * Send TxStateCoordinatorRequest.
      *
-     * @param primaryConsistentId Node id to send the request to.
-     * @param txId Transaction id.
-     * @param timestamp Timestamp to pass to target node.
+     * @param p Transaction state resolution parameters.
+     * @param coordinatorClusterNode Node to send the request to.
      * @return Completable future of {@link TxStateResponse}.
      */
     public CompletableFuture<TxStateResponse> resolveTxStateFromCoordinator(
-            String primaryConsistentId,
-            UUID txId,
-            HybridTimestamp timestamp
+            TxStateResolutionParameters p,
+            InternalClusterNode coordinatorClusterNode
     ) {
-        return messagingService.invoke(
-                        primaryConsistentId,
-                        TX_MESSAGES_FACTORY.txStateCoordinatorRequest()
-                                .readTimestamp(timestamp)
-                                .txId(txId)
-                                .build(),
-                        RPC_TIMEOUT_MILLIS)
+        HybridTimestamp readTimestamp = p.readTimestamp() == null ? HybridTimestamp.MIN_VALUE : p.readTimestamp();
+        TxStateCoordinatorRequest request = txStateResolutionV2Enabled
+                ? TX_MESSAGES_FACTORY.txStateCoordinatorRequestV2()
+                        .readTimestamp(readTimestamp)
+                        .txId(p.txId())
+                        .senderCurrentConsistencyToken(p.senderCurrentConsistencyToken())
+                        .senderGroupId(toReplicationGroupIdMessageNullable(REPLICA_MESSAGES_FACTORY, p.senderGroupId()))
+                        .commitPartitionId(toReplicationGroupIdMessage(REPLICA_MESSAGES_FACTORY, p.commitGroupId()))
+                        .build()
+                : TX_MESSAGES_FACTORY.txStateCoordinatorRequest()
+                        .readTimestamp(readTimestamp)
+                        .txId(p.txId())
+                        .build();
+
+        return messagingService.invoke(coordinatorClusterNode, request, RPC_TIMEOUT_MILLIS)
                 .thenApply(resp -> {
                     assert resp instanceof TxStateResponse : "Unsupported response type [type=" + resp.getClass().getSimpleName() + ']';
 
                     return (TxStateResponse) resp;
                 });
+    }
+
+    /**
+     * Send TxStateCommitPartitionRequest.
+     *
+     * @param p Transaction state resolution parameters.
+     * @param primaryConsistentId Node id to send the request to.
+     * @param consistencyToken Enlistment consistency token.
+     * @return Completable future of {@link TransactionMeta}.
+     */
+    public CompletableFuture<TransactionMeta> resolveTxStateFromPrimaryReplica(
+            TxStateResolutionParameters p,
+            String primaryConsistentId,
+            Long consistencyToken
+    ) {
+        RowIdMessage rowId = p.rowIdMessage(TX_MESSAGES_FACTORY);
+
+        requireNonNull(rowId, "RowIdMessage is required to resolve transaction state from primary replica");
+
+        return replicaService.invoke(
+                primaryConsistentId,
+                TX_MESSAGES_FACTORY.txStatePrimaryReplicaRequest()
+                        .groupId(toReplicationGroupIdMessage(REPLICA_MESSAGES_FACTORY, p.senderGroupId()))
+                        .txId(p.txId())
+                        .enlistmentConsistencyToken(consistencyToken)
+                        .rowId(rowId)
+                        .readTimestamp(p.readTimestamp())
+                        .newestCommitTimestamp(p.newestCommitTimestamp())
+                        .tableId(p.tableId())
+                        .build()
+        );
     }
 
     /**
@@ -290,5 +359,17 @@ public class TxMessageSender {
         }
 
         return messages;
+    }
+
+    /**
+     * Sends a message to kill a transaction to its coordinator.
+     *
+     * @param coordinator The coordinator.
+     * @param txId The id.
+     */
+    public void kill(InternalClusterNode coordinator, UUID txId) {
+        TxKillMessage message = TX_MESSAGES_FACTORY.txKillMessage().txId(txId).build();
+
+        messagingService.send(coordinator, message);
     }
 }

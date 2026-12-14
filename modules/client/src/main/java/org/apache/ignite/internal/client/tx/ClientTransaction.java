@@ -17,6 +17,7 @@
 
 package org.apache.ignite.internal.client.tx;
 
+import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_COLOCATED_TABLE_ENLISTMENT;
 import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_PIGGYBACK;
 import static org.apache.ignite.internal.lang.IgniteStringFormatter.format;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
@@ -134,8 +135,8 @@ public class ClientTransaction implements Transaction {
         this.tracker = tracker;
         this.timeout = timeout;
 
-        if (cpm != null) {
-            // if commit partition is known, we can attempt to do direct mappings in this transaction.
+        // Older coordinators can acknowledge a commit without cleaning every colocated table.
+        if (cpm != null && (isReadOnly || ch.protocolContext().isFeatureSupported(TX_COLOCATED_TABLE_ENLISTMENT))) {
             this.commitTableId = cpm.tableId();
             this.commitPartition = cpm.partition();
         } else {

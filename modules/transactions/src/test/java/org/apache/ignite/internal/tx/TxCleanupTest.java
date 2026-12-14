@@ -42,6 +42,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import org.apache.ignite.internal.configuration.testframework.ConfigurationExtension;
 import org.apache.ignite.internal.configuration.testframework.InjectConfiguration;
 import org.apache.ignite.internal.hlc.ClockService;
@@ -66,6 +68,7 @@ import org.apache.ignite.internal.tx.impl.TxCleanupRequestSender;
 import org.apache.ignite.internal.tx.impl.TxMessageSender;
 import org.apache.ignite.internal.tx.impl.VolatileTxStateMetaStorage;
 import org.apache.ignite.network.NetworkAddress;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -105,6 +108,8 @@ public class TxCleanupTest extends IgniteAbstractTest {
 
     private TxCleanupRequestSender cleanupRequestSender;
 
+    private final ScheduledExecutorService cleanupExecutor = Executors.newSingleThreadScheduledExecutor();
+
     private TransactionIdGenerator idGenerator;
 
     private TxMessageSender txMessageSender;
@@ -129,7 +134,12 @@ public class TxCleanupTest extends IgniteAbstractTest {
         PlacementDriverHelper placementDriverHelper = new PlacementDriverHelper(placementDriver, clockService);
 
         cleanupRequestSender = new TxCleanupRequestSender(txMessageSender, placementDriverHelper, mock(
-                VolatileTxStateMetaStorage.class));
+                VolatileTxStateMetaStorage.class), cleanupExecutor, cleanupExecutor, topologyService);
+    }
+
+    @AfterEach
+    void stopCleanupExecutor() {
+        cleanupExecutor.shutdownNow();
     }
 
     @Test

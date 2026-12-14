@@ -17,7 +17,6 @@
 
 package org.apache.ignite.internal.testframework;
 
-import static java.lang.Thread.sleep;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.function.Function.identity;
@@ -52,6 +51,7 @@ import java.util.Map.Entry;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -60,8 +60,11 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -77,6 +80,7 @@ import org.apache.ignite.internal.thread.ThreadOperation;
 import org.apache.ignite.internal.util.ExceptionUtils;
 import org.apache.ignite.lang.IgniteException;
 import org.hamcrest.CustomMatcher;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.TestInfo;
@@ -1081,5 +1085,169 @@ public final class IgniteTestUtils {
      */
     public static UUID deriveUuidFrom(String str) {
         return new UUID(str.hashCode(), new StringBuilder(str).reverse().toString().hashCode());
+    }
+
+    /**
+     * Sleep for a while.
+     *
+     * @param millis Time to sleep in milliseconds.
+     */
+    public static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Non-concurrent executor service for test purposes.
+     *
+     * @return Executor service.
+     */
+    public static ExecutorService testSyncExecutorService() {
+        return new AbstractExecutorService() {
+            @Override
+            public void shutdown() {
+                // No-op.
+            }
+
+            @Override
+            public @NotNull List<Runnable> shutdownNow() {
+                return List.of();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return false;
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return false;
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return false;
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                command.run();
+            }
+        };
+    }
+
+    /**
+     * Non-concurrent scheduled executor service for test purposes. Uses CompletableFuture#delayedExecutor.
+     *
+     * @return Executor service.
+     */
+    public static ScheduledExecutorService testSyncScheduledExecutorService() {
+        return new ScheduledExecutorService() {
+            private final ExecutorService delegate = testSyncExecutorService();
+
+            @Override
+            public void execute(@NotNull Runnable command) {
+                delegate.execute(command);
+            }
+
+            @Override
+            public void shutdown() {
+                delegate.shutdown();
+            }
+
+            @Override
+            public @NotNull List<Runnable> shutdownNow() {
+                return delegate.shutdownNow();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return delegate.isShutdown();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return delegate.isTerminated();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, @NotNull TimeUnit unit) throws InterruptedException {
+                return delegate.awaitTermination(timeout, unit);
+            }
+
+            @Override
+            public @NotNull <T> Future<T> submit(@NotNull Callable<T> task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public @NotNull <T> Future<T> submit(@NotNull Runnable task, T result) {
+                return delegate.submit(task, result);
+            }
+
+            @Override
+            public @NotNull Future<?> submit(@NotNull Runnable task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public @NotNull <T> List<Future<T>> invokeAll(@NotNull Collection<? extends Callable<T>> tasks) throws InterruptedException {
+                return delegate.invokeAll(tasks);
+            }
+
+            @Override
+            public @NotNull <T> List<Future<T>> invokeAll(@NotNull Collection<? extends Callable<T>> tasks, long timeout,
+                    @NotNull TimeUnit unit) throws InterruptedException {
+                return delegate.invokeAll(tasks, timeout, unit);
+            }
+
+            @Override
+            public @NotNull <T> T invokeAny(@NotNull Collection<? extends Callable<T>> tasks)
+                    throws InterruptedException, ExecutionException {
+                return delegate.invokeAny(tasks);
+            }
+
+            @Override
+            public <T> T invokeAny(@NotNull Collection<? extends Callable<T>> tasks, long timeout, @NotNull TimeUnit unit)
+                    throws ExecutionException, InterruptedException, TimeoutException {
+                return delegate.invokeAny(tasks, timeout, unit);
+            }
+
+            @Override
+            public @NotNull ScheduledFuture<?> schedule(@NotNull Runnable command, long delay, @NotNull TimeUnit unit) {
+                CompletableFuture.delayedExecutor(delay, unit).execute(command);
+                return null;
+            }
+
+            @Override
+            public @NotNull <V> ScheduledFuture<V> schedule(@NotNull Callable<V> callable, long delay, @NotNull TimeUnit unit) {
+                CompletableFuture.delayedExecutor(delay, unit).execute(() -> {
+                    try {
+                        callable.call();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+
+                return null;
+            }
+
+            @Override
+            public @NotNull ScheduledFuture<?> scheduleAtFixedRate(@NotNull Runnable command, long initialDelay, long period,
+                    @NotNull TimeUnit unit) {
+                throw new UnsupportedOperationException("Not implemented.");
+            }
+
+            @Override
+            public @NotNull ScheduledFuture<?> scheduleWithFixedDelay(@NotNull Runnable command, long initialDelay, long delay,
+                    @NotNull TimeUnit unit) {
+                throw new UnsupportedOperationException("Not implemented.");
+            }
+        };
     }
 }

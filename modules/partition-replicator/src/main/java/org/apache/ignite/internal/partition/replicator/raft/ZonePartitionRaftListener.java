@@ -240,7 +240,11 @@ public class ZonePartitionRaftListener implements RaftGroupListener {
                     // Adjust safe time before completing update to reduce waiting.
                     if (safeTimestamp != null) {
                         try {
-                            safeTimeTracker.update(safeTimestamp, commandIndex, commandTerm, command);
+                            if (command instanceof SafeTimeSyncCommand) {
+                                safeTimeTracker.updateForSafeTimeSync(safeTimestamp, commandIndex, commandTerm, command);
+                            } else {
+                                safeTimeTracker.update(safeTimestamp, commandIndex, commandTerm, command);
+                            }
                         } catch (TrackerClosedException ignored) {
                             // Ignored.
                         }

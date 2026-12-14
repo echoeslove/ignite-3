@@ -33,6 +33,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.ignite.internal.hlc.ClockService;
 import org.apache.ignite.internal.logger.IgniteLogger;
@@ -77,6 +78,9 @@ public class TxCleanupRequestHandler {
 
     private final Executor cleanupExecutor;
 
+    private final Consumer<UUID> cleanupStarted;
+    private final Consumer<UUID> cleanupFinished;
+
     /** Cleanup processor. */
     private final WriteIntentSwitchProcessor writeIntentSwitchProcessor;
 
@@ -104,12 +108,29 @@ public class TxCleanupRequestHandler {
             RemotelyTriggeredResourceRegistry resourcesRegistry,
             Executor cleanupExecutor
     ) {
+        this(messagingService, lockManager, clockService, writeIntentSwitchProcessor, resourcesRegistry, cleanupExecutor,
+                txId -> { }, txId -> { });
+    }
+
+    /** Creates a cleanup handler with lifecycle callbacks protecting local metadata from vacuum. */
+    public TxCleanupRequestHandler(
+            MessagingService messagingService,
+            LockManager lockManager,
+            ClockService clockService,
+            WriteIntentSwitchProcessor writeIntentSwitchProcessor,
+            RemotelyTriggeredResourceRegistry resourcesRegistry,
+            Executor cleanupExecutor,
+            Consumer<UUID> cleanupStarted,
+            Consumer<UUID> cleanupFinished
+    ) {
         this.messagingService = messagingService;
         this.lockManager = lockManager;
         this.clockService = clockService;
         this.writeIntentSwitchProcessor = writeIntentSwitchProcessor;
         this.remotelyTriggeredResourceRegistry = resourcesRegistry;
         this.cleanupExecutor = cleanupExecutor;
+        this.cleanupStarted = cleanupStarted;
+        this.cleanupFinished = cleanupFinished;
     }
 
     /**
@@ -132,6 +153,16 @@ public class TxCleanupRequestHandler {
     private void processTxCleanup(TxCleanupMessage txCleanupMessage, InternalClusterNode sender, @Nullable Long correlationId) {
         assert correlationId != null;
 
+        cleanupStarted.accept(txCleanupMessage.txId());
+        try {
+            processTrackedCleanup(txCleanupMessage, sender, correlationId);
+        } catch (Throwable error) {
+            cleanupFinished.accept(txCleanupMessage.txId());
+            throw error;
+        }
+    }
+
+    private void processTrackedCleanup(TxCleanupMessage txCleanupMessage, InternalClusterNode sender, Long correlationId) {
         Map<EnlistedPartitionGroup, CompletableFuture<?>> writeIntentSwitches = new HashMap<>();
 
         // These cleanups will all be local.
@@ -161,41 +192,46 @@ public class TxCleanupRequestHandler {
         // If the partition collection is empty (likely to be the recovery case)- just run 'release locks'.
         allOf(writeIntentSwitches.values().toArray(new CompletableFuture<?>[0]))
                 .whenComplete((unused, ex) -> {
-                    releaseTxLocks(txCleanupMessage.txId());
+                    try {
+                        releaseTxLocks(txCleanupMessage.txId());
 
-                    remotelyTriggeredResourceRegistry.close(txCleanupMessage.txId());
+                        remotelyTriggeredResourceRegistry.close(txCleanupMessage.txId());
 
-                    NetworkMessage msg;
-                    if (ex == null) {
-                        msg = prepareResponse();
-                    } else {
-                        msg = prepareErrorResponse(txCleanupMessage.txId(), ex);
+                        NetworkMessage msg;
+                        if (ex == null) {
+                            msg = prepareResponse();
+                        } else {
+                            msg = prepareErrorResponse(txCleanupMessage.txId(), ex);
 
-                        // Run durable cleanup for the partitions that we failed to cleanup properly.
-                        // No need to wait on this future.
-                        writeIntentSwitches.forEach((groupId, future) -> {
-                            if (future.isCompletedExceptionally()) {
-                                writeIntentSwitchProcessor
-                                        .switchWriteIntentsWithRetry(
-                                                txCleanupMessage.commit(),
-                                                txCleanupMessage.commitTimestamp(),
-                                                txCleanupMessage.txId(),
-                                                groupId
-                                        )
-                                        .thenAccept(this::processWriteIntentSwitchResponse)
-                                        .whenComplete((retryRes, retryEx) -> {
-                                            if (retryEx != null && writeIntentSwitchFailureShouldBeLogged(retryEx)) {
-                                                LOG.warn(
-                                                        "Second cleanup attempt failed (the transaction outcome is not affected) [txId={}]",
-                                                        retryEx, txCleanupMessage.txId()
-                                                );
-                                            }
-                                        });
-                            }
-                        });
+                            // Run durable cleanup for the partitions that we failed to cleanup properly.
+                            // No need to wait on this future.
+                            writeIntentSwitches.forEach((groupId, future) -> {
+                                if (future.isCompletedExceptionally()) {
+                                    writeIntentSwitchProcessor
+                                            .switchWriteIntentsWithRetry(
+                                                    txCleanupMessage.commit(),
+                                                    txCleanupMessage.commitTimestamp(),
+                                                    txCleanupMessage.txId(),
+                                                    groupId
+                                            )
+                                            .thenAccept(this::processWriteIntentSwitchResponse)
+                                            .whenComplete((retryRes, retryEx) -> {
+                                                if (retryEx != null && writeIntentSwitchFailureShouldBeLogged(retryEx)) {
+                                                    LOG.warn(
+                                                            "Second cleanup attempt failed (the transaction outcome is not affected) "
+                                                                    + "[txId={}]",
+                                                            retryEx, txCleanupMessage.txId()
+                                                    );
+                                                }
+                                            });
+                                }
+                            });
+                        }
+
+                        messagingService.respond(sender, msg, correlationId);
+                    } finally {
+                        cleanupFinished.accept(txCleanupMessage.txId());
                     }
-
-                    messagingService.respond(sender, msg, correlationId);
                 });
     }
 

@@ -82,7 +82,10 @@ public enum ProtocolBitmaskFeature {
     /**
      * Compute task ID for broadcast jobs.
      */
-    COMPUTE_TASK_ID(11);
+    COMPUTE_TASK_ID(11),
+
+    /** Direct transaction enlistment preserves every table in a colocated partition. */
+    TX_COLOCATED_TABLE_ENLISTMENT(12);
 
     private static final EnumSet<ProtocolBitmaskFeature> ALL_FEATURES_AS_ENUM_SET =
             EnumSet.allOf(ProtocolBitmaskFeature.class);

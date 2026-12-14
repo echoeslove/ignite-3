@@ -140,7 +140,6 @@ import org.apache.ignite.internal.partition.replicator.schema.FullTableSchema;
 import org.apache.ignite.internal.partition.replicator.schema.ValidationSchemasSource;
 import org.apache.ignite.internal.partition.replicator.schemacompat.IncompatibleSchemaVersionException;
 import org.apache.ignite.internal.partition.replicator.schemacompat.InternalSchemaVersionMismatchException;
-import org.apache.ignite.internal.placementdriver.PlacementDriver;
 import org.apache.ignite.internal.placementdriver.TestPlacementDriver;
 import org.apache.ignite.internal.placementdriver.TestReplicaMetaImpl;
 import org.apache.ignite.internal.raft.Command;
@@ -189,7 +188,6 @@ import org.apache.ignite.internal.table.distributed.TableSchemaAwareIndexStorage
 import org.apache.ignite.internal.table.distributed.index.IndexMetaStorage;
 import org.apache.ignite.internal.table.distributed.index.IndexUpdateHandler;
 import org.apache.ignite.internal.table.distributed.replicator.PartitionReplicaListener;
-import org.apache.ignite.internal.table.distributed.replicator.TransactionStateResolver;
 import org.apache.ignite.internal.table.impl.DummyInternalTableImpl;
 import org.apache.ignite.internal.table.impl.DummySchemaManagerImpl;
 import org.apache.ignite.internal.table.metrics.TableMetricSource;
@@ -208,8 +206,11 @@ import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.UpdateCommandResult;
 import org.apache.ignite.internal.tx.impl.EnlistedPartitionGroup;
 import org.apache.ignite.internal.tx.impl.HeapLockManager;
+import org.apache.ignite.internal.tx.impl.PlacementDriverHelper;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
 import org.apache.ignite.internal.tx.impl.TxMessageSender;
+import org.apache.ignite.internal.tx.impl.TxRecoveryEngine;
 import org.apache.ignite.internal.tx.impl.WaitDieDeadlockPreventionPolicy;
 import org.apache.ignite.internal.tx.message.PartitionEnlistmentMessage;
 import org.apache.ignite.internal.tx.message.TransactionMetaMessage;
@@ -460,6 +461,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
     @BeforeEach
     public void beforeTest() {
+        lenient().when(txManager.writeIntentSwitchExecutor()).thenReturn(Runnable::run);
         doAnswer(invocation -> {
             catalogServiceEventProducer.listen(invocation.getArgument(0), invocation.getArgument(1));
 
@@ -607,12 +609,15 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
                 clockService,
                 clusterNodeResolver,
                 messagingService,
-                mock(PlacementDriver.class),
+                mock(PlacementDriverHelper.class),
                 new TxMessageSender(
                         messagingService,
                         mock(ReplicaService.class),
                         clockService
-                )
+                ),
+                new TxRecoveryEngine(txManager, mock(ClusterNodeResolver.class)),
+                new Lazy<>(() -> mock(InternalClusterNode.class)),
+                Runnable::run
         );
 
         transactionStateResolver.start();
@@ -623,6 +628,19 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
         FailureManager failureManager = new NoOpFailureManager();
 
+        ReplicaService replicaService = mock(ReplicaService.class);
+
+        var txMessageSender = new TxMessageSender(
+                messagingService,
+                replicaService,
+                clockService
+        );
+
+        var txRecoveryEngine = new TxRecoveryEngine(
+                txManager,
+                topologySrv
+        );
+
         zonePartitionReplicaListener = new ZonePartitionReplicaListener(
                 txStateStorage,
                 clockService,
@@ -631,12 +649,16 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
                 schemaSyncService,
                 catalogService,
                 placementDriver,
+                new PlacementDriverHelper(placementDriver, clockService),
                 clusterNodeResolver,
                 mockRaftClient,
                 failureManager,
                 new SystemPropertiesNodeProperties(),
                 localNode,
-                zonePartitionId
+                zonePartitionId,
+                transactionStateResolver,
+                txMessageSender,
+                txRecoveryEngine
         );
 
         tableReplicaProcessor = new PartitionReplicaListener(
@@ -815,7 +837,11 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
         );
     }
 
-    private static TablePartitionIdMessage commitPartitionId() {
+    private static org.apache.ignite.internal.replicator.message.ReplicationGroupIdMessage commitPartitionId() {
+        if (colocationEnabled()) {
+            return REPLICA_MESSAGES_FACTORY.zonePartitionIdMessage().zoneId(1).partitionId(PART_ID).build();
+        }
+
         return REPLICA_MESSAGES_FACTORY.tablePartitionIdMessage()
                 .partitionId(PART_ID)
                 .tableId(TABLE_ID)
@@ -1339,6 +1365,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
     @Test
     public void testTxStateReplicaRequestEmptyState() throws Exception {
+        when(txManager.cleanup(any(), any(String.class), any(), anyBoolean(), any())).thenReturn(nullCompletedFuture());
         doAnswer(invocation -> {
             UUID txId = invocation.getArgument(6);
 
@@ -1354,10 +1381,14 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
             return nullCompletedFuture();
         }).when(txManager).finish(any(), any(), anyBoolean(), anyBoolean(), anyBoolean(), any(), any());
 
-        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
                 .groupId(tablePartitionIdMessage(grpId))
                 .txId(newTxId())
                 .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(PART_ID).uuid(randomUUID()).build())
+                .tableId(TABLE_ID)
+                .senderGroupId(tablePartitionIdMessage(grpId))
+                .senderCurrentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
                 .build(), randomUUID());
 
         assertThat(fut, willSucceedFast());
@@ -1377,10 +1408,11 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
         HybridTimestamp readTimestamp = clock.now();
 
-        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
                 .groupId(tablePartitionIdMessage(grpId))
                 .txId(txId)
                 .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(PART_ID).uuid(randomUUID()).build())
                 .build(), localNode.id());
 
         assertThat(fut, willSucceedFast());
@@ -1396,7 +1428,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
     @Test
     @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
     public void testWriteIntentOnPrimaryReplicaSingleUpdate() {
-        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, mocked -> tableReplicaProcessor);
+        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, (mocked, unused) -> tableReplicaProcessor);
 
         UUID txId = newTxId();
         AtomicInteger counter = new AtomicInteger();
@@ -1430,7 +1462,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
     @Test
     @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
     public void testWriteIntentOnPrimaryReplicaUpdateAll() {
-        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, mocked -> tableReplicaProcessor);
+        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, (mocked, unused) -> tableReplicaProcessor);
 
         UUID txId = newTxId();
         AtomicInteger counter = new AtomicInteger();
@@ -1484,7 +1516,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
         when(catalogService.activeCatalog(reliableCatalogVersionTs.longValue())).thenThrow(new CatalogNotFoundException("Oops"));
         when(catalogService.earliestCatalog()).thenReturn(mockEarliestCatalog);
 
-        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, mocked -> tableReplicaProcessor);
+        zonePartitionReplicaListener.addTableReplicaProcessor(TABLE_ID, (mocked, unused) -> tableReplicaProcessor);
 
         CompletableFuture<ReplicaResult> invokeFuture = zonePartitionReplicaListener.invoke(
                 TX_MESSAGES_FACTORY.writeIntentSwitchReplicaRequest()
@@ -1586,10 +1618,11 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
     public void testEnsureReplicaIsPrimaryThrowsPrimaryReplicaMissIfEnlistmentConsistencyTokenDoesNotMatchTheOneInLease() {
         localLeader = false;
 
-        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
                 .groupId(tablePartitionIdMessage(grpId))
                 .txId(newTxId())
                 .enlistmentConsistencyToken(10L)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(PART_ID).uuid(randomUUID()).build())
                 .build(), localNode.id());
 
         assertThrowsWithCause(
@@ -1603,10 +1636,11 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
         placementDriver.setPrimaryReplicaSupplier(() -> new TestReplicaMetaImpl("node3", nodeId(3)));
 
-        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+        CompletableFuture<ReplicaResult> fut = zonePartitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
                 .groupId(tablePartitionIdMessage(grpId))
                 .txId(newTxId())
                 .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(PART_ID).uuid(randomUUID()).build())
                 .build(), localNode.id());
 
         assertThrowsWithCause(
@@ -1637,7 +1671,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
         CompletableFuture<?> future = zonePartitionReplicaListener.invoke(
                 TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                         .groupId(tablePartitionIdMessage(commitPartitionId))
-                        .commitPartitionId(tablePartitionIdMessage(commitPartitionId))
+                        .commitPartitionId(commitPartitionId())
                         .groups(
                                 groups.entrySet().stream()
                                         .collect(toMap(
@@ -1694,7 +1728,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
         TxFinishReplicaRequest commitRequest = TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                 .groupId(tablePartitionIdMessage(grpId))
-                .commitPartitionId(tablePartitionIdMessage(grpId))
+                .commitPartitionId(commitPartitionId())
                 .txId(txId)
                 .groups(Map.of(tablePartitionIdMessage(grpId), partitionEnlistmentMessage(localNode.name(), Set.of(grpId.tableId()))))
                 .commit(true)
@@ -1713,7 +1747,7 @@ public class ZonePartitionReplicaListenerTest extends IgniteAbstractTest {
 
         TxFinishReplicaRequest commitRequest = TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                 .groupId(tablePartitionIdMessage(grpId))
-                .commitPartitionId(tablePartitionIdMessage(grpId))
+                .commitPartitionId(commitPartitionId())
                 .txId(txId)
                 .groups(Map.of(tablePartitionIdMessage(grpId), partitionEnlistmentMessage(localNode.name(), Set.of(grpId.tableId()))))
                 .commit(false)

@@ -35,10 +35,10 @@ import static org.apache.ignite.internal.tx.TxState.COMMITTED;
 import static org.apache.ignite.internal.tx.TxState.FINISHING;
 import static org.apache.ignite.internal.tx.TxState.PENDING;
 import static org.apache.ignite.internal.tx.TxState.isFinalState;
+import static org.apache.ignite.internal.tx.TxStateMetaFinishing.castToFinishing;
 import static org.apache.ignite.internal.util.CompletableFutures.falseCompletedFuture;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
 import static org.apache.ignite.internal.util.IgniteUtils.shutdownAndAwaitTermination;
-import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_READ_ONLY_TOO_OLD_ERR;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -71,7 +72,7 @@ import org.apache.ignite.internal.failure.handlers.NoOpFailureHandler;
 import org.apache.ignite.internal.hlc.ClockService;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.hlc.HybridTimestampTracker;
-import org.apache.ignite.internal.lang.IgniteInternalException;
+import org.apache.ignite.internal.lang.IgniteSystemProperties;
 import org.apache.ignite.internal.logger.IgniteLogger;
 import org.apache.ignite.internal.logger.Loggers;
 import org.apache.ignite.internal.lowwatermark.LowWatermark;
@@ -81,7 +82,6 @@ import org.apache.ignite.internal.network.ClusterService;
 import org.apache.ignite.internal.network.InternalClusterNode;
 import org.apache.ignite.internal.network.MessagingService;
 import org.apache.ignite.internal.network.NetworkMessage;
-import org.apache.ignite.internal.network.NetworkMessageHandler;
 import org.apache.ignite.internal.network.TopologyService;
 import org.apache.ignite.internal.placementdriver.PlacementDriver;
 import org.apache.ignite.internal.placementdriver.event.PrimaryReplicaEvent;
@@ -97,11 +97,14 @@ import org.apache.ignite.internal.replicator.message.ReplicaResponse;
 import org.apache.ignite.internal.systemview.api.SystemView;
 import org.apache.ignite.internal.systemview.api.SystemViewProvider;
 import org.apache.ignite.internal.thread.IgniteThreadFactory;
+import org.apache.ignite.internal.tx.DeadlockPreventionPolicy;
 import org.apache.ignite.internal.tx.InternalTransaction;
 import org.apache.ignite.internal.tx.InternalTxOptions;
 import org.apache.ignite.internal.tx.LocalRwTxCounter;
+import org.apache.ignite.internal.tx.LocalTxCleanup;
 import org.apache.ignite.internal.tx.LockManager;
 import org.apache.ignite.internal.tx.MismatchingTransactionOutcomeInternalException;
+import org.apache.ignite.internal.tx.OutdatedReadOnlyTransactionInternalException;
 import org.apache.ignite.internal.tx.PartitionEnlistment;
 import org.apache.ignite.internal.tx.PendingTxPartitionEnlistment;
 import org.apache.ignite.internal.tx.TransactionMeta;
@@ -111,8 +114,9 @@ import org.apache.ignite.internal.tx.TxState;
 import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.TxStateMetaFinishing;
 import org.apache.ignite.internal.tx.configuration.TransactionConfiguration;
-import org.apache.ignite.internal.tx.impl.DeadlockPreventionPolicyImpl.TxIdComparators;
 import org.apache.ignite.internal.tx.impl.TransactionInflights.ReadWriteTxContext;
+import org.apache.ignite.internal.tx.message.TxKillMessage;
+import org.apache.ignite.internal.tx.message.TxMessageGroup;
 import org.apache.ignite.internal.tx.message.WriteIntentSwitchReplicatedInfo;
 import org.apache.ignite.internal.tx.metrics.ResourceVacuumMetrics;
 import org.apache.ignite.internal.tx.metrics.TransactionMetricsSource;
@@ -130,7 +134,15 @@ import org.jetbrains.annotations.TestOnly;
  *
  * <p>Uses 2PC for atomic commitment and 2PL for concurrency control.
  */
-public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemViewProvider {
+public class TxManagerImpl implements TxManager, SystemViewProvider {
+    /** Cluster-wide startup choice; activate only after all nodes have been upgraded and drained. */
+    public static final String WOUND_WAIT_PROPERTY = "IGNITE_TX_WOUND_WAIT";
+
+    @Override
+    public boolean requiresCoordinatorEnlistment() {
+        return lockManager.policy() instanceof WoundWaitDeadlockPreventionPolicy;
+    }
+
     private static final String ABANDONED_CHECK_TS_PROP = "txnAbandonedCheckTs";
 
     private static final long ABANDONED_CHECK_TS_PROP_DEFAULT_VALUE = 5_000;
@@ -142,8 +154,6 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     public static final String RESOURCE_TTL_PROP = "txnResourceTtl";
 
     private static final int RESOURCE_TTL_PROP_DEFAULT_VALUE = 30 * 1000;
-
-    private static final TxIdComparators DEFAULT_TX_ID_COMPARATOR = TxIdComparators.NATURAL;
 
     private static final long DEFAULT_LOCK_TIMEOUT = 0;
 
@@ -179,6 +189,8 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     private final PlacementDriver placementDriver;
 
     private final PlacementDriverHelper placementDriverHelper;
+
+    private final LocalTxCleanupCoordinator localTxCleanup;
 
     private final LongSupplier idleSafeTimePropagationPeriodMsSupplier;
 
@@ -387,17 +399,28 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
 
         var writeIntentSwitchProcessor = new WriteIntentSwitchProcessor(placementDriverHelper, txMessageSender, topologyService);
 
-        txCleanupRequestHandler = new TxCleanupRequestHandler(
-                messagingService,
+        txCleanupRequestSender =
+                new TxCleanupRequestSender(
+                        txMessageSender, placementDriverHelper, txStateVolatileStorage,
+                        writeIntentSwitchPool, commonScheduler, topologyService);
+
+        localTxCleanup = new LocalTxCleanupCoordinator(
                 lockManager,
-                clockService,
-                writeIntentSwitchProcessor,
-                resourcesRegistry,
-                writeIntentSwitchPool
+                writeIntentSwitchPool,
+                txStateVolatileStorage::state,
+                (txId, state) -> txCleanupRequestSender.cleanup(
+                        state.commitPartitionId(), topologyService.localMember().name(), txId,
+                        state.txState() == COMMITTED, state.commitTimestamp())
         );
 
-        txCleanupRequestSender =
-                new TxCleanupRequestSender(txMessageSender, placementDriverHelper, txStateVolatileStorage);
+        txCleanupRequestHandler = new TxCleanupRequestHandler(
+                messagingService, lockManager, clockService, writeIntentSwitchProcessor, resourcesRegistry, writeIntentSwitchPool,
+                txId -> txStateVolatileStorage.updateMeta(txId, state -> {
+                    localTxCleanup.cleanupStarted(txId);
+                    return state;
+                }),
+                localTxCleanup::cleanupFinished
+        );
 
         txMetrics = new TransactionMetricsSource(clockService);
     }
@@ -524,9 +547,8 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
 
         boolean lockAcquired = lowWatermark.tryLock(txId, readTimestamp);
         if (!lockAcquired) {
-            throw new IgniteInternalException(
-                    TX_READ_ONLY_TOO_OLD_ERR,
-                    "Attempted to read data below the garbage collection watermark: [readTimestamp={}, gcTimestamp={}]",
+            throw new OutdatedReadOnlyTransactionInternalException(
+                    "Attempted to read data below the garbage collection watermark",
                     readTimestamp,
                     lowWatermark.getLowWatermark());
         }
@@ -679,7 +701,7 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
         if (finishingStateMeta != stateMeta) {
             // If the state is FINISHING then someone else is in the middle of finishing this tx.
             if (stateMeta.txState() == FINISHING) {
-                return ((TxStateMetaFinishing) stateMeta).txFinishFuture()
+                return castToFinishing(txId, stateMeta).txFinishFuture()
                         .thenCompose(meta -> checkTxOutcome(commitIntent, txId, meta));
             } else {
                 // The TX has already been finished. Check whether it finished with the same outcome.
@@ -735,7 +757,7 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
             Map<ReplicationGroupId, PendingTxPartitionEnlistment> enlistedGroups,
             UUID txId,
             CompletableFuture<TransactionMeta> txFinishFuture,
-            boolean unlock
+            boolean unlockOnly
     ) {
         HybridTimestamp commitTimestamp = commitTimestamp(commit);
         // In case of commit it's required to check whether current primaries are still the same that were enlisted and whether
@@ -751,7 +773,8 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
                             Map<ReplicationGroupId, PartitionEnlistment> groups = enlistedGroups.entrySet().stream()
                                     .collect(toMap(Entry::getKey, Entry::getValue));
 
-                            if (unlock) {
+                            if (unlockOnly && commit) {
+                                // Go with waitCleanupFuture path to avoid a race with inflight operations.
                                 return txCleanupRequestSender.cleanup(null, groups, verifiedCommit, commitTimestamp, txId)
                                         .thenAccept(ignored -> {
                                             // Don't keep useless state.
@@ -952,9 +975,15 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     }
 
     @Override
-    public InternalTransaction beginRemote(UUID txId, TablePartitionId commitPartId, UUID coord, long token, long timeout,
-            Consumer<Throwable> cb) {
-        assert commitPartId.tableId() > 0 && commitPartId.partitionId() >= 0 : "Illegal condition for direct mapping: " + commitPartId;
+    public InternalTransaction beginRemote(
+            UUID txId,
+            ReplicationGroupId commitPartId,
+            UUID coord,
+            long token,
+            long timeout,
+            Consumer<Throwable> cb
+    ) {
+        assertReplicationGroupType(commitPartId);
 
         // Switch to default timeout if needed.
         timeout = timeout == USE_CONFIGURED_TIMEOUT_DEFAULT ? txConfig.readWriteTimeoutMillis().value() : timeout;
@@ -1010,16 +1039,52 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
         return tx;
     }
 
+    /** Select once on startup: mixed-policy rolling activation is not supported. */
+    private DeadlockPreventionPolicy createDeadlockPreventionPolicy() {
+        if (!IgniteSystemProperties.getBoolean(WOUND_WAIT_PROPERTY)) {
+            return new WaitDieDeadlockPreventionPolicy();
+        }
+
+        return new WoundWaitDeadlockPreventionPolicy() {
+            @Override
+            public @Nullable Throwable transactionFailure(UUID txId) {
+                TxStateMeta state = txStateVolatileStorage.state(txId);
+                return state == null ? null : state.lastException();
+            }
+
+            @Override
+            public long waitTimeout() {
+                return DEFAULT_LOCK_TIMEOUT;
+            }
+
+            @Override
+            public void failAction(UUID owner) {
+                // TODO IGNITE-28447 sendTxRecoveryMessage and delete locks.
+                TxStateMeta state = txStateVolatileStorage.state(owner);
+                if (state == null || state.txCoordinatorId() == null) {
+                    return; // Tx state is invalid. Locks will be cleaned up by tx recovery process.
+                }
+
+                InternalClusterNode coordinator = topologyService.getById(state.txCoordinatorId());
+                if (coordinator == null) {
+                    return; // Tx is abandoned. Locks will be cleaned up by tx recovery process.
+                }
+
+                txMessageSender.kill(coordinator, owner);
+            }
+        };
+    }
+
     @Override
     public CompletableFuture<Void> startAsync(ComponentContext componentContext) {
-        var deadlockPreventionPolicy = new DeadlockPreventionPolicyImpl(DEFAULT_TX_ID_COMPARATOR, DEFAULT_LOCK_TIMEOUT);
+        txStateVolatileStorage.start();
 
         // TODO https://issues.apache.org/jira/browse/IGNITE-23539
-        lockManager.start(deadlockPreventionPolicy);
+        lockManager.start(createDeadlockPreventionPolicy());
 
         localNodeId = topologyService.localMember().id();
 
-        messagingService.addMessageHandler(ReplicaMessageGroup.class, this);
+        messagingService.addMessageHandler(ReplicaMessageGroup.class, this::handleReplicaAsyncResponse);
 
         persistentTxStateVacuumizer = new PersistentTxStateVacuumizer(
                 replicaService,
@@ -1027,8 +1092,6 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
                 clockService,
                 placementDriver
         );
-
-        txStateVolatileStorage.start();
 
         txViewProvider.init(localNodeId, txStateVolatileStorage.statesMap());
 
@@ -1051,6 +1114,8 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
         metricsManager.registerSource(txMetrics);
         metricsManager.enable(txMetrics);
 
+        messagingService.addMessageHandler(TxMessageGroup.class, this::handleTxKillMessage);
+
         return nullCompletedFuture();
     }
 
@@ -1068,6 +1133,7 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     @Override
     public void beforeNodeStop() {
         isStopping = true;
+        localTxCleanup.stop();
         orphanDetector.stop();
     }
 
@@ -1113,6 +1179,16 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     }
 
     @Override
+    public void registerLocalTxResources(UUID txId, LocalTxCleanup participant) {
+        localTxCleanup.register(txId, participant);
+    }
+
+    @Override
+    public void unregisterLocalTxResources(UUID txId, LocalTxCleanup participant) {
+        localTxCleanup.unregister(txId, participant);
+    }
+
+    @Override
     public LockManager lockManager() {
         return lockManager;
     }
@@ -1151,19 +1227,53 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     }
 
     @Override
+    public CompletableFuture<Void> cleanup(
+            ReplicationGroupId commitPartitionId,
+            String node,
+            UUID txId,
+            boolean commit,
+            @Nullable HybridTimestamp commitTimestamp
+    ) {
+        assertReplicationGroupType(commitPartitionId);
+
+        return txCleanupRequestSender.cleanup(commitPartitionId, node, txId, commit, commitTimestamp);
+    }
+
+    @Override
     public CompletableFuture<Void> vacuum(ResourceVacuumMetrics resourceVacuumMetrics) {
-        if (persistentTxStateVacuumizer == null) {
+        if (persistentTxStateVacuumizer == null || isStopping) {
             return nullCompletedFuture(); // Not started yet.
         }
 
         long vacuumObservationTimestamp = System.currentTimeMillis();
 
-        return txStateVolatileStorage.vacuum(
+        Map<UUID, TxStateMeta> localCleanupCandidates = new ConcurrentHashMap<>();
+
+        CompletableFuture<Void> vacuum = txStateVolatileStorage.vacuum(
                 vacuumObservationTimestamp,
                 longProperty(systemCfg, RESOURCE_TTL_PROP, RESOURCE_TTL_PROP_DEFAULT_VALUE),
                 persistentTxStateVacuumizer::vacuumPersistentTxStates,
-                resourceVacuumMetrics
+                resourceVacuumMetrics,
+                (txId, state) -> {
+                    if (localTxCleanup.hasResources(txId)) {
+                        localCleanupCandidates.put(txId, state);
+                        return false;
+                    }
+                    return true;
+                }
         );
+
+        // Local recovery must not wait for an unrelated persistent vacuum request to regain its majority.
+        scheduleLocalCleanupCandidates(localCleanupCandidates);
+        return vacuum.whenComplete((unused, error) -> scheduleLocalCleanupCandidates(localCleanupCandidates));
+    }
+
+    private void scheduleLocalCleanupCandidates(Map<UUID, TxStateMeta> candidates) {
+        candidates.forEach((txId, state) -> {
+            if (candidates.remove(txId, state)) {
+                localTxCleanup.cleanup(txId, state);
+            }
+        });
     }
 
     @Override
@@ -1171,8 +1281,7 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
         TxStateMeta state = txStateVolatileStorage.state(txId);
 
         if (state != null && state.tx() != null) {
-            // TODO: IGNITE-24382 Kill implicit read-write transaction.
-            if (!state.tx().isReadOnly() && state.tx().implicit()) {
+            if (state.tx().implicit() && !state.tx().isReadOnly() && !requiresCoordinatorEnlistment()) {
                 return falseCompletedFuture();
             }
 
@@ -1188,6 +1297,11 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
     }
 
     @Override
+    public Executor writeIntentSwitchExecutor() {
+        return writeIntentSwitchPool;
+    }
+
+    @Override
     public CompletableFuture<Void> executeWriteIntentSwitchAsync(Runnable runnable) {
         return runAsync(runnable, writeIntentSwitchPool);
     }
@@ -1200,14 +1314,28 @@ public class TxManagerImpl implements TxManager, NetworkMessageHandler, SystemVi
         transactionInflights.markReadOnlyTxFinished(txId);
     }
 
-    @Override
-    public void onReceived(NetworkMessage message, InternalClusterNode sender, @Nullable Long correlationId) {
-        if (!(message instanceof ReplicaResponse) || correlationId != null) {
+    private void handleTxKillMessage(NetworkMessage message, InternalClusterNode sender, @Nullable Long correlationId) { // NOPMD
+        if (!(message instanceof TxKillMessage) || !requiresCoordinatorEnlistment()) {
             return;
         }
 
-        // Ignore error responses here. A transaction will be rolled back in other place.
+        TxKillMessage killMessage = (TxKillMessage) message;
+        kill(killMessage.txId());
+    }
+
+    private void handleReplicaAsyncResponse(NetworkMessage message, InternalClusterNode sender, @Nullable Long correlationId) { // NOPMD
+        if (!(message instanceof ReplicaResponse)) {
+            return;
+        }
+
+        // A delayed failure must retire its inflight and prevent a successful commit.
         if (message instanceof ErrorReplicaResponse) {
+            Throwable error = ((ErrorReplicaResponse) message).throwable();
+            Throwable cause = org.apache.ignite.internal.util.ExceptionUtils.unwrapCause(error);
+            if (cause instanceof org.apache.ignite.internal.tx.DelayedAckException) {
+                var delayed = (org.apache.ignite.internal.tx.DelayedAckException) cause;
+                transactionInflights.removeInflight(delayed.txId(), delayed);
+            }
             return;
         }
 

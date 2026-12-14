@@ -18,6 +18,7 @@
 package org.apache.ignite.internal.tx;
 
 import static org.apache.ignite.internal.testframework.matchers.CompletableFutureExceptionMatcher.willThrow;
+import static org.apache.ignite.internal.testframework.matchers.CompletableFutureExceptionMatcher.willThrowWithCauseOrSuppressed;
 import static org.apache.ignite.internal.testframework.matchers.CompletableFutureMatcher.willCompleteSuccessfully;
 import static org.apache.ignite.internal.testframework.matchers.CompletableFutureMatcher.willSucceedFast;
 import static org.apache.ignite.internal.tx.LockMode.IS;
@@ -506,13 +507,14 @@ public abstract class AbstractLockManagerTest extends IgniteAbstractTest {
 
         Lock lock2 = lockManager.acquire(txId2, key, S).join();
 
-        CompletableFuture<?> fut1 = lockManager.acquire(txId1, key, X);
+        CompletableFuture<Lock> fut1 = lockManager.acquire(txId1, key, X);
 
-        assertFalse(fut1.isDone());
+        // The older shared owner rejects this upgrade without waiting for the youngest owner to leave.
+        expectConflict(fut1);
+        assertEquals(S, lockManager.waiter(key, txId1).lockMode());
 
         lockManager.release(lock2);
-        assertTrue(fut1.isDone());
-        assertTrue(fut1.isCompletedExceptionally());
+        expectConflict(fut1);
     }
 
     @Test
@@ -888,7 +890,8 @@ public abstract class AbstractLockManagerTest extends IgniteAbstractTest {
         var tx2xLock = lockManager.acquire(tx2, key, X);
 
         assertFalse(tx1xLock.isDone());
-        assertFalse(tx2xLock.isDone());
+        expectConflict(tx2xLock);
+        assertEquals(S, lockManager.waiter(key, tx2).lockMode());
 
         lockManager.release(tx3Lock.join());
 
@@ -991,7 +994,7 @@ public abstract class AbstractLockManagerTest extends IgniteAbstractTest {
     }
 
     @Test
-    public void testWaitNotInOrder() {
+    public void testWaitNotInOrderRejectsHigherPriorityConflict() {
         LockKey key = lockKey();
 
         UUID tx1 = TestTransactionIds.newTransactionId();
@@ -1015,11 +1018,14 @@ public abstract class AbstractLockManagerTest extends IgniteAbstractTest {
         lockManager.release(tx3, key, S);
 
         assertThat(tx1Lock, willSucceedFast());
+        expectConflict(tx2Lock);
 
         lockManager.release(tx1, key, IX);
         lockManager.release(tx3, key, IX);
 
-        assertThat(tx2Lock, willSucceedFast());
+        expectConflict(tx2Lock);
+        assertThat(lockManager.acquire(tx2, key, X), willSucceedFast());
+        lockManager.releaseAll(tx2);
     }
 
     @Test
@@ -1123,6 +1129,107 @@ public abstract class AbstractLockManagerTest extends IgniteAbstractTest {
         lockManager.releaseAll(tx3);
 
         assertThat(f, willCompleteSuccessfully());
+    }
+
+    @Test
+    public void testFailWaiter() {
+        UUID older = TestTransactionIds.newTransactionId();
+        UUID newer = TestTransactionIds.newTransactionId();
+
+        CompletableFuture<Lock> fut1 = lockManager.acquire(newer, lockKey(), X);
+        assertTrue(fut1.isDone());
+
+        CompletableFuture<Lock> fut2 = lockManager.acquire(older, lockKey(), S);
+        assertFalse(fut2.isDone());
+
+        // Should do nothing then called on owner.
+        lockManager.failAllWaiters(newer, new Exception());
+        assertFalse(fut2.isDone());
+
+        lockManager.failAllWaiters(older, new Exception("test"));
+        assertThat(fut2, willThrowWithCauseOrSuppressed(Exception.class, "test"));
+
+        lockManager.releaseAll(older);
+        lockManager.releaseAll(newer);
+    }
+
+    @Test
+    public void testFailWaiter2() {
+        UUID tx1 = TestTransactionIds.newTransactionId();
+        UUID tx2 = TestTransactionIds.newTransactionId();
+        UUID tx3 = TestTransactionIds.newTransactionId();
+
+        CompletableFuture<Lock> fut1 = lockManager.acquire(tx1, lockKey(), S);
+        assertTrue(fut1.isDone());
+
+        CompletableFuture<Lock> fut2 = lockManager.acquire(tx2, lockKey(), S);
+        assertTrue(fut2.isDone());
+
+        CompletableFuture<Lock> fut3 = lockManager.acquire(tx3, lockKey(), S);
+        assertTrue(fut3.isDone());
+
+        CompletableFuture<Lock> fut4 = lockManager.acquire(tx2, lockKey(), X);
+        assertThat(fut4, willThrowWithCauseOrSuppressed(LockException.class));
+        assertEquals(S, lockManager.waiter(lockKey(), tx2).lockMode());
+
+        lockManager.releaseAll(tx3);
+
+        assertThat(fut4, willThrowWithCauseOrSuppressed(LockException.class));
+        // Failing already invalidated waiter should do nothing.
+        lockManager.failAllWaiters(tx2, new Exception());
+
+        lockManager.releaseAll(tx2);
+        lockManager.releaseAll(tx1);
+    }
+
+    @Test
+    public void testFailWaiter3() {
+        UUID tx1 = TestTransactionIds.newTransactionId();
+        UUID tx2 = TestTransactionIds.newTransactionId();
+        UUID tx3 = TestTransactionIds.newTransactionId();
+
+        CompletableFuture<Lock> fut3 = lockManager.acquire(tx3, lockKey(), S);
+        assertTrue(fut3.isDone());
+
+        CompletableFuture<Lock> fut2 = lockManager.acquire(tx2, lockKey(), X);
+        assertFalse(fut2.isDone());
+
+        CompletableFuture<Lock> fut1 = lockManager.acquire(tx1, lockKey(), S);
+        assertTrue(fut1.isDone());
+
+        lockManager.releaseAll(tx3);
+
+        assertThat(fut2, willThrowWithCauseOrSuppressed(LockException.class));
+        // Failing already invalidated waiter should do nothing.
+        lockManager.failAllWaiters(tx2, new Exception());
+
+        lockManager.releaseAll(tx2);
+        lockManager.releaseAll(tx1);
+    }
+
+    @Test
+    public void testFailWaiter4() {
+        UUID tx1 = TestTransactionIds.newTransactionId();
+        UUID tx2 = TestTransactionIds.newTransactionId();
+        UUID tx3 = TestTransactionIds.newTransactionId();
+
+        CompletableFuture<Lock> fut3 = lockManager.acquire(tx3, lockKey(), S);
+        assertTrue(fut3.isDone());
+
+        CompletableFuture<Lock> fut2 = lockManager.acquire(tx2, lockKey(), X);
+        assertFalse(fut2.isDone());
+
+        CompletableFuture<Lock> fut1 = lockManager.acquire(tx1, lockKey(), X);
+        assertFalse(fut1.isDone());
+
+        lockManager.failAllWaiters(tx2, new Exception("test"));
+        assertThat(fut2, willThrowWithCauseOrSuppressed(Exception.class, "test"));
+        assertFalse(fut1.isDone());
+
+        lockManager.releaseAll(tx3);
+        assertThat(fut1, willCompleteSuccessfully());
+
+        lockManager.releaseAll(tx1);
     }
 
     /**

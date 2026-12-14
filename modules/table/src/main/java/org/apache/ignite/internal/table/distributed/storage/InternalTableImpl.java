@@ -144,6 +144,7 @@ import org.apache.ignite.internal.utils.PrimaryReplica;
 import org.apache.ignite.lang.IgniteException;
 import org.apache.ignite.table.QualifiedName;
 import org.apache.ignite.table.QualifiedNameHelper;
+import org.apache.ignite.tx.RetriableTransactionException;
 import org.apache.ignite.tx.TransactionException;
 import org.jetbrains.annotations.Nullable;
 
@@ -437,27 +438,32 @@ public class InternalTableImpl implements InternalTable {
 
         CompletableFuture<R> fut;
 
-        if (enlistment != null) {
-            assert !actualTx.implicit();
+        try {
+            if (enlistment != null) {
+                assert !actualTx.implicit();
 
-            fut = trackingInvoke(
-                    actualTx,
-                    partId,
-                    enlistmentConsistencyToken -> fac.apply(actualTx, partGroupId, enlistmentConsistencyToken),
-                    false,
-                    enlistment,
-                    noWriteChecker,
-                    txManager.lockRetryCount()
-            );
-        } else {
-            fut = enlistAndInvoke(
-                    actualTx,
-                    partId,
-                    enlistmentConsistencyToken -> fac.apply(
-                            actualTx, partGroupId, enlistmentConsistencyToken),
-                    actualTx.implicit(),
-                    noWriteChecker
-            );
+                fut = trackingInvoke(
+                        actualTx,
+                        partId,
+                        enlistmentConsistencyToken -> fac.apply(actualTx, partGroupId, enlistmentConsistencyToken),
+                        false,
+                        enlistment,
+                        noWriteChecker,
+                        txManager.lockRetryCount()
+                );
+            } else {
+                fut = enlistAndInvoke(
+                        actualTx,
+                        partId,
+                        enlistmentConsistencyToken -> fac.apply(
+                                actualTx, partGroupId, enlistmentConsistencyToken),
+                        actualTx.implicit(),
+                        noWriteChecker
+                );
+            }
+
+        } catch (Throwable error) {
+            fut = failedFuture(error);
         }
 
         return postEnlist(fut, false, actualTx, actualTx.implicit()).handle((r, e) -> {
@@ -467,9 +473,8 @@ public class InternalTableImpl implements InternalTable {
 
                     long ts = (txStartTs == null) ? actualTx.schemaTimestamp().getPhysical() : txStartTs;
 
-                    if (canRetry(e, ts, timeout)) {
-                        return enlistInTx(row, null, fac, noWriteChecker, ts);
-                    }
+                    return retryImplicitFailure(actualTx, e, ts, timeout,
+                            () -> enlistInTx(row, null, fac, noWriteChecker, ts));
                 }
 
                 sneakyThrow(e);
@@ -547,30 +552,34 @@ public class InternalTableImpl implements InternalTable {
 
             CompletableFuture<T> fut;
 
-            if (enlistment != null) {
-                assert !actualTx.implicit();
+            try {
+                if (enlistment != null) {
+                    assert !actualTx.implicit();
 
-                fut = trackingInvoke(
-                        actualTx,
-                        partitionId,
-                        enlistmentConsistencyToken ->
-                                fac.create(rowBatch.requestedRows, actualTx, replicationGroupId, enlistmentConsistencyToken, false),
-                        false,
-                        enlistment,
-                        noOpChecker,
-                        txManager.lockRetryCount()
-                );
-            } else {
-                fut = enlistAndInvoke(
-                        actualTx,
-                        partitionId,
-                        enlistmentConsistencyToken ->
-                                fac.create(rowBatch.requestedRows, actualTx, replicationGroupId, enlistmentConsistencyToken, full),
-                        full,
-                        noOpChecker
-                );
+                    fut = trackingInvoke(
+                            actualTx,
+                            partitionId,
+                            enlistmentConsistencyToken ->
+                                    fac.create(rowBatch.requestedRows, actualTx, replicationGroupId, enlistmentConsistencyToken, false),
+                            false,
+                            enlistment,
+                            noOpChecker,
+                            txManager.lockRetryCount()
+                    );
+                } else {
+                    fut = enlistAndInvoke(
+                            actualTx,
+                            partitionId,
+                            enlistmentConsistencyToken ->
+                                    fac.create(rowBatch.requestedRows, actualTx, replicationGroupId, enlistmentConsistencyToken, full),
+                            full,
+                            noOpChecker
+                    );
+                }
+
+            } catch (Throwable error) {
+                fut = failedFuture(error);
             }
-
             rowBatch.resultFuture = fut;
         }
 
@@ -583,9 +592,8 @@ public class InternalTableImpl implements InternalTable {
 
                     long ts = (txStartTs == null) ? actualTx.schemaTimestamp().getPhysical() : txStartTs;
 
-                    if (canRetry(e, ts, timeout)) {
-                        return enlistInTx(keyRows, null, fac, reducer, noOpChecker, ts);
-                    }
+                    return retryImplicitFailure(actualTx, e, ts, timeout,
+                            () -> enlistInTx(keyRows, null, fac, reducer, noOpChecker, ts));
                 }
 
                 sneakyThrow(e);
@@ -677,6 +685,40 @@ public class InternalTableImpl implements InternalTable {
                 .build();
     }
 
+    private <T> CompletableFuture<T> retryImplicitFailure(
+            InternalTransaction tx, Throwable error, long started, long timeout,
+            java.util.function.Supplier<CompletableFuture<T>> retry
+    ) {
+        Throwable original = tx.failureReason();
+        if (hasCause(original, RetriableTransactionException.class)
+                && matchAny(unwrapCause(error), TX_ALREADY_FINISHED_ERR,
+                        org.apache.ignite.lang.ErrorGroups.Transactions.TX_KILLED_ERR)) {
+            // A participant may have returned the old 3.1 already-finished error after a known kill.
+            // Do not retry until the coordinator's abort/cleanup has actually completed.
+            return tx.rollbackAsync().handle((unused, rollbackError) -> {
+                if (rollbackError != null && !hasCause(rollbackError,
+                        org.apache.ignite.internal.tx.TransactionKilledException.class)) {
+                    return CompletableFuture.<T>failedFuture(rollbackError);
+                }
+                Throwable known = new TransactionException(TX_ALREADY_FINISHED_ERR,
+                        "Transaction aborted before retry [txId=" + tx.id() + ']', original);
+                return retryImplicitIfAllowed(known, started, timeout, retry);
+            }).thenCompose(identity());
+        }
+        return retryImplicitIfAllowed(error, started, timeout, retry);
+    }
+
+    private <T> CompletableFuture<T> retryImplicitIfAllowed(
+            Throwable error, long started, long timeout,
+            java.util.function.Supplier<CompletableFuture<T>> retry
+    ) {
+        if (!canRetry(error, started, timeout)) {
+            return failedFuture(error);
+        }
+        // Completing an old lock waiter can run this callback synchronously inside a partition lock.
+        return CompletableFuture.supplyAsync(retry, txManager.writeIntentSwitchExecutor()).thenCompose(identity());
+    }
+
     private static boolean canRetry(Throwable e, long ts, long timeout) {
         return exceptionAllowsImplicitTxRetry(e) && coarseCurrentTimeMillis() - ts < timeout;
     }
@@ -750,19 +792,8 @@ public class InternalTableImpl implements InternalTable {
             if (req.isWrite()) {
                 // Track only write requests from explicit transactions.
                 if (!tx.remote() && !transactionInflights.addInflight(tx.id())) {
-                    int code = TX_ALREADY_FINISHED_ERR;
-                    if (tx.isRolledBackWithTimeoutExceeded()) {
-                        code = TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR;
-                    }
-
-                    return failedFuture(
-                            new TransactionException(code, format(
-                                    "Transaction is already finished [tableName={}, partId={}, txState={}, timeoutExceeded={}].",
-                                    tableName,
-                                    partId,
-                                    tx.state(),
-                                    tx.isRolledBackWithTimeoutExceeded()
-                            )));
+                    // TODO IGNITE-28461 fail fast if TxContext.err != null.
+                    return failedFuture(tx.enlistFailedException());
                 }
 
                 return replicaSvc.<R>invoke(enlistment.primaryNodeConsistentId(), request).thenApply(res -> {
@@ -846,6 +877,7 @@ public class InternalTableImpl implements InternalTable {
             }
 
             if (e != null) {
+                tx0.recordFailure(unwrapCause(e));
                 CompletableFuture<Void> rollbackFuture;
                 if (isFinishedDueToTimeout(e)) {
                     rollbackFuture = tx0.rollbackTimeoutExceededAsync();
@@ -857,7 +889,16 @@ public class InternalTableImpl implements InternalTable {
                     if (err != null) {
                         e.addSuppressed(err);
                     }
-                    sneakyThrow(e);
+                    Throwable failure = e;
+                    Throwable original = tx0.failureReason();
+                    if (err == null && hasCause(original, RetriableTransactionException.class)
+                            && matchAny(unwrapCause(e), TX_ALREADY_FINISHED_ERR,
+                                    org.apache.ignite.lang.ErrorGroups.Transactions.TX_KILLED_ERR)) {
+                        failure = new TransactionException(TX_ALREADY_FINISHED_ERR,
+                                "Transaction aborted [txId=" + tx0.id() + ']', original);
+                        failure.addSuppressed(e);
+                    }
+                    sneakyThrow(failure);
                     return null;
                 }); // Preserve failed state.
             } else {
@@ -2643,7 +2684,8 @@ public class InternalTableImpl implements InternalTable {
      * @return True if retrying is possible, false otherwise.
      */
     private static boolean exceptionAllowsImplicitTxRetry(Throwable e) {
-        return matchAny(unwrapCause(e), ACQUIRE_LOCK_ERR, REPLICA_MISS_ERR, GROUP_OVERLOADED_ERR);
+        return hasCause(e, RetriableTransactionException.class)
+                || matchAny(unwrapCause(e), ACQUIRE_LOCK_ERR, REPLICA_MISS_ERR, GROUP_OVERLOADED_ERR);
     }
 
     private CompletableFuture<ReplicaMeta> awaitPrimaryReplica(ReplicationGroupId replicationGroupId, HybridTimestamp timestamp) {

@@ -21,9 +21,11 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_DELAYED_ACKS;
 import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_DIRECT_MAPPING;
 import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_PIGGYBACK;
+import static org.apache.ignite.internal.util.ExceptionUtils.matchAny;
 import static org.apache.ignite.internal.util.ExceptionUtils.sneakyThrow;
 import static org.apache.ignite.internal.util.ExceptionUtils.unwrapCause;
 import static org.apache.ignite.lang.ErrorGroups.Common.INTERNAL_ERR;
+import static org.apache.ignite.lang.ErrorGroups.Replicator.REPLICA_MISS_ERR;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -493,6 +495,11 @@ public class ClientTable implements Table {
                                 .thenCompose(t -> loadSchemaAndReadData(t, reader))
                                 .handle((ret, ex) -> {
                                     if (ex != null) {
+                                        if (pm != null && matchAny(unwrapCause(ex), REPLICA_MISS_ERR)) {
+                                            // A lease change can be missed by the global assignment timestamp.
+                                            invalidatePartitionAssignment(partitionsFut);
+                                        }
+
                                         // Retry schema errors, if any.
                                         Throwable cause = ex;
 
@@ -653,6 +660,16 @@ public class ClientTable implements Table {
         return pa != null
                 && pa.timestamp >= timestamp
                 && !pa.partitionsFut.isCompletedExceptionally();
+    }
+
+    private void invalidatePartitionAssignment(CompletableFuture<List<String>> usedAssignment) {
+        synchronized (partitionAssignmentLock) {
+            PartitionAssignment current = partitionAssignment;
+
+            if (current != null && current.partitionsFut == usedAssignment) {
+                partitionAssignment = null;
+            }
+        }
     }
 
     /**

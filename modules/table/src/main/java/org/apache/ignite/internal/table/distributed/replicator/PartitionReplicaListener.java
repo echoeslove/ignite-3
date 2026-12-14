@@ -17,6 +17,7 @@
 
 package org.apache.ignite.internal.table.distributed.replicator;
 
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.allOf;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static java.util.concurrent.CompletableFuture.failedFuture;
@@ -40,13 +41,19 @@ import static org.apache.ignite.internal.tx.TxState.ABORTED;
 import static org.apache.ignite.internal.tx.TxState.COMMITTED;
 import static org.apache.ignite.internal.tx.TxState.FINISHING;
 import static org.apache.ignite.internal.tx.TxState.PENDING;
+import static org.apache.ignite.internal.tx.TxState.UNKNOWN;
 import static org.apache.ignite.internal.tx.TxState.isFinalState;
+import static org.apache.ignite.internal.tx.TxStateMeta.builder;
+import static org.apache.ignite.internal.tx.TxStateMetaFinishing.castToFinishing;
+import static org.apache.ignite.internal.tx.TxStateMetaUnknown.txStateMetaUnknown;
+import static org.apache.ignite.internal.tx.impl.TxStateResolutionParameters.txStateResolutionParameters;
 import static org.apache.ignite.internal.util.CollectionUtils.nullOrEmpty;
 import static org.apache.ignite.internal.util.CompletableFutures.allOfToList;
 import static org.apache.ignite.internal.util.CompletableFutures.emptyCollectionCompletedFuture;
 import static org.apache.ignite.internal.util.CompletableFutures.emptyListCompletedFuture;
 import static org.apache.ignite.internal.util.CompletableFutures.isCompletedSuccessfully;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
+import static org.apache.ignite.internal.util.ExceptionUtils.sneakyThrow;
 import static org.apache.ignite.internal.util.ExceptionUtils.unwrapCause;
 import static org.apache.ignite.internal.util.IgniteUtils.findAny;
 import static org.apache.ignite.internal.util.IgniteUtils.findFirst;
@@ -56,13 +63,11 @@ import static org.apache.ignite.lang.ErrorGroups.Common.INTERNAL_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Replicator.CURSOR_CLOSE_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_ALREADY_FINISHED_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR;
-import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_READ_ONLY_TOO_OLD_ERR;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
-import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -73,7 +78,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -82,6 +86,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.apache.ignite.internal.binarytuple.BinaryTupleCommon;
 import org.apache.ignite.internal.catalog.Catalog;
+import org.apache.ignite.internal.catalog.CatalogNotFoundException;
 import org.apache.ignite.internal.catalog.CatalogService;
 import org.apache.ignite.internal.catalog.descriptors.CatalogTableDescriptor;
 import org.apache.ignite.internal.catalog.events.CatalogEvent;
@@ -106,7 +111,6 @@ import org.apache.ignite.internal.partition.replicator.ReplicaTableProcessor;
 import org.apache.ignite.internal.partition.replicator.ReplicaTxFinishMarker;
 import org.apache.ignite.internal.partition.replicator.ReplicationRaftCommandApplicator;
 import org.apache.ignite.internal.partition.replicator.TableAwareReplicaRequestPreProcessor;
-import org.apache.ignite.internal.partition.replicator.TxRecoveryEngine;
 import org.apache.ignite.internal.partition.replicator.handlers.MinimumActiveTxTimeReplicaRequestHandler;
 import org.apache.ignite.internal.partition.replicator.handlers.TxCleanupRecoveryRequestHandler;
 import org.apache.ignite.internal.partition.replicator.handlers.TxFinishReplicaRequestHandler;
@@ -147,6 +151,7 @@ import org.apache.ignite.internal.partition.replicator.schemacompat.Incompatible
 import org.apache.ignite.internal.partition.replicator.schemacompat.SchemaCompatibilityValidator;
 import org.apache.ignite.internal.partitiondistribution.Assignments;
 import org.apache.ignite.internal.placementdriver.LeasePlacementDriver;
+import org.apache.ignite.internal.placementdriver.ReplicaMeta;
 import org.apache.ignite.internal.raft.Command;
 import org.apache.ignite.internal.raft.ExecutorInclinedRaftCommandRunner;
 import org.apache.ignite.internal.raft.PeersAndLearners;
@@ -196,13 +201,16 @@ import org.apache.ignite.internal.table.distributed.StorageUpdateHandler;
 import org.apache.ignite.internal.table.distributed.TableSchemaAwareIndexStorage;
 import org.apache.ignite.internal.table.distributed.TableUtils;
 import org.apache.ignite.internal.table.distributed.index.IndexMetaStorage;
+import org.apache.ignite.internal.table.distributed.replicator.PartitionInflights.CleanupContext;
 import org.apache.ignite.internal.table.distributed.replicator.handlers.BuildIndexReplicaRequestHandler;
 import org.apache.ignite.internal.table.metrics.TableMetricSource;
 import org.apache.ignite.internal.tx.Lock;
 import org.apache.ignite.internal.tx.LockKey;
 import org.apache.ignite.internal.tx.LockManager;
 import org.apache.ignite.internal.tx.LockMode;
+import org.apache.ignite.internal.tx.OutdatedReadOnlyTransactionInternalException;
 import org.apache.ignite.internal.tx.PendingTxPartitionEnlistment;
+import org.apache.ignite.internal.tx.PrimaryReplicaChangeDuringWriteIntentResolutionException;
 import org.apache.ignite.internal.tx.TransactionMeta;
 import org.apache.ignite.internal.tx.TxManager;
 import org.apache.ignite.internal.tx.TxState;
@@ -210,11 +218,14 @@ import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.UpdateCommandResult;
 import org.apache.ignite.internal.tx.impl.FullyQualifiedResourceId;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
+import org.apache.ignite.internal.tx.impl.TxRecoveryEngine;
 import org.apache.ignite.internal.tx.message.TableWriteIntentSwitchReplicaRequest;
 import org.apache.ignite.internal.tx.message.TxCleanupRecoveryRequest;
 import org.apache.ignite.internal.tx.message.TxFinishReplicaRequest;
 import org.apache.ignite.internal.tx.message.TxRecoveryMessage;
 import org.apache.ignite.internal.tx.message.TxStateCommitPartitionRequest;
+import org.apache.ignite.internal.tx.message.TxStatePrimaryReplicaRequest;
 import org.apache.ignite.internal.tx.message.VacuumTxStateReplicaRequest;
 import org.apache.ignite.internal.tx.message.WriteIntentSwitchReplicaRequest;
 import org.apache.ignite.internal.tx.message.WriteIntentSwitchReplicaRequestBase;
@@ -321,7 +332,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
 
     private final Supplier<Map<Integer, IndexLocker>> indexesLockers;
 
-    private final ConcurrentMap<UUID, TxCleanupReadyFutureList> txCleanupReadyFutures = new ConcurrentHashMap<>();
+    private final PartitionInflights partitionInflights = new PartitionInflights(this::cleanupLocal);
 
     /** Cleanup futures. */
     private final ConcurrentHashMap<RowId, CompletableFuture<?>> rowCleanupMap = new ConcurrentHashMap<>();
@@ -331,6 +342,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
     private final SchemaSyncService schemaSyncService;
 
     private final CatalogService catalogService;
+
+    private final LeasePlacementDriver placementDriver;
 
     /** Busy lock to stop synchronously. */
     private final IgniteSpinBusyLock busyLock = new IgniteSpinBusyLock();
@@ -439,6 +452,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         this.storageUpdateHandler = storageUpdateHandler;
         this.schemaSyncService = schemaSyncService;
         this.catalogService = catalogService;
+        this.placementDriver = placementDriver;
         this.remotelyTriggeredResourceRegistry = remotelyTriggeredResourceRegistry;
         this.schemaRegistry = schemaRegistry;
         this.lowWatermark = lowWatermark;
@@ -464,12 +478,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         reliableCatalogVersions = new ReliableCatalogVersions(schemaSyncService, catalogService);
         raftCommandApplicator = new ReplicationRaftCommandApplicator(raftCommandRunner, replicationGroupId);
         replicaTxFinishMarker = new ReplicaTxFinishMarker(txManager);
-        TxRecoveryEngine txRecoveryEngine = new TxRecoveryEngine(
-                txManager,
-                clusterNodeResolver,
-                replicationGroupId,
-                this::createAbandonedTxRecoveryEnlistment
-        );
+        TxRecoveryEngine txRecoveryEngine = transactionStateResolver.recoveryEngine();
 
         txFinishReplicaRequestHandler = new TxFinishReplicaRequestHandler(
                 txStatePartitionStorage,
@@ -486,11 +495,15 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
                 txStatePartitionStorage,
                 txManager,
                 clusterNodeResolver,
-                localNode,
-                txRecoveryEngine
+                txRecoveryEngine,
+                transactionStateResolver.messageSender(),
+                transactionStateResolver.placementDriverHelper(),
+                replicationGroupId,
+                localNode
         );
 
-        txRecoveryMessageHandler = new TxRecoveryMessageHandler(txStatePartitionStorage, replicationGroupId, txRecoveryEngine);
+        txRecoveryMessageHandler = new TxRecoveryMessageHandler(
+                txStatePartitionStorage, replicationGroupId, txRecoveryEngine, txManager, localNode);
 
         txCleanupRecoveryRequestHandler = new TxCleanupRecoveryRequestHandler(
                 txStatePartitionStorage,
@@ -568,16 +581,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
             var req = (ReadWriteReplicaRequest) request;
 
             // Saving state is not needed for full transactions.
-            if (!req.full()) {
-                txManager.updateTxMeta(req.transactionId(), old -> new TxStateMeta(
-                        PENDING,
-                        req.coordinatorId(),
-                        req.commitPartitionId().asReplicationGroupId(),
-                        null,
-                        old == null ? null : old.tx(),
-                        old == null ? null : old.isFinishedDueToTimeout()
-                ));
-            }
+            replicaTouch(req.transactionId(), req.coordinatorId(), req.commitPartitionId().asReplicationGroupId());
         }
 
         if (request instanceof TxRecoveryMessage) {
@@ -671,6 +675,13 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         return fromAssignments(pendingAssignments.nodes());
     }
 
+    private void replicaTouch(UUID txId, UUID coordinatorId, ReplicationGroupId commitPartitionId) {
+        txManager.updateTxMeta(txId, old -> builder(old, PENDING)
+                .txCoordinatorId(coordinatorId)
+                .commitPartitionId(commitPartitionId)
+                .build());
+    }
+
     private static void setDelayedAckProcessor(@Nullable ReplicaResult result, @Nullable BiConsumer<Object, Throwable> proc) {
         if (result != null) {
             result.delayedAckProcessor = proc;
@@ -695,11 +706,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         if (request instanceof ReadWriteSingleRowReplicaRequest) {
             var req = (ReadWriteSingleRowReplicaRequest) request;
 
-            var opId = new OperationId(senderId, req.timestamp().longValue());
-
             return appendTxCommand(
                     req.transactionId(),
-                    opId,
                     req.requestType(),
                     req.full(),
                     () -> processSingleEntryAction(req, replicaPrimacy.leaseStartTime()).whenComplete(
@@ -708,11 +716,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         } else if (request instanceof ReadWriteSingleRowPkReplicaRequest) {
             var req = (ReadWriteSingleRowPkReplicaRequest) request;
 
-            var opId = new OperationId(senderId, req.timestamp().longValue());
-
             return appendTxCommand(
                     req.transactionId(),
-                    opId,
                     req.requestType(),
                     req.full(),
                     () -> processSingleEntryAction(req, replicaPrimacy.leaseStartTime()).whenComplete(
@@ -721,11 +726,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         } else if (request instanceof ReadWriteMultiRowReplicaRequest) {
             var req = (ReadWriteMultiRowReplicaRequest) request;
 
-            var opId = new OperationId(senderId, req.timestamp().longValue());
-
             return appendTxCommand(
                     req.transactionId(),
-                    opId,
                     req.requestType(),
                     req.full(),
                     () -> processMultiEntryAction(req, replicaPrimacy.leaseStartTime()).whenComplete(
@@ -734,11 +736,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         } else if (request instanceof ReadWriteMultiRowPkReplicaRequest) {
             var req = (ReadWriteMultiRowPkReplicaRequest) request;
 
-            var opId = new OperationId(senderId, req.timestamp().longValue());
-
             return appendTxCommand(
                     req.transactionId(),
-                    opId,
                     req.requestType(),
                     req.full(),
                     () -> processMultiEntryAction(req, replicaPrimacy.leaseStartTime()).whenComplete(
@@ -747,11 +746,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         } else if (request instanceof ReadWriteSwapRowReplicaRequest) {
             var req = (ReadWriteSwapRowReplicaRequest) request;
 
-            var opId = new OperationId(senderId, req.timestamp().longValue());
-
             return appendTxCommand(
                     req.transactionId(),
-                    opId,
                     req.requestType(),
                     req.full(),
                     () -> processTwoEntriesAction(req, replicaPrimacy.leaseStartTime()).whenComplete(
@@ -765,19 +761,10 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
             // We treat SCAN as 2pc and only switch to a 1pc mode if all table rows fit in the bucket and the transaction is implicit.
             // See `req.full() && (err != null || rows.size() < req.batchSize())` condition.
             // If they don't fit the bucket, the transaction is treated as 2pc.
-            txManager.updateTxMeta(req.transactionId(), old -> new TxStateMeta(
-                    PENDING,
-                    req.coordinatorId(),
-                    req.commitPartitionId().asReplicationGroupId(),
-                    null,
-                    old == null ? null : old.tx(),
-                    old == null ? null : old.isFinishedDueToTimeout()
-            ));
-
-            var opId = new OperationId(senderId, req.timestamp().longValue());
+            replicaTouch(req.transactionId(), req.coordinatorId(), req.commitPartitionId().asReplicationGroupId());
 
             // Implicit RW scan can be committed locally on a last batch or error.
-            return appendTxCommand(req.transactionId(), opId, RW_SCAN, false, () -> processScanRetrieveBatchAction(req))
+            return appendTxCommand(req.transactionId(), RW_SCAN, false, () -> processScanRetrieveBatchAction(req))
                     .thenCompose(rows -> {
                         if (allElementsAreNull(rows)) {
                             return completedFuture(rows);
@@ -824,7 +811,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         } else if (request instanceof TxStateCommitPartitionRequest) {
             assert !nodeProperties.colocationEnabled() : request;
 
-            return txStateCommitPartitionReplicaRequestHandler.handle((TxStateCommitPartitionRequest) request);
+            return txStateCommitPartitionReplicaRequestHandler.handle((TxStateCommitPartitionRequest) request, senderId);
         } else if (request instanceof VacuumTxStateReplicaRequest) {
             assert !nodeProperties.colocationEnabled() : request;
 
@@ -833,6 +820,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
             assert !nodeProperties.colocationEnabled() : request;
 
             return minimumActiveTxTimeReplicaRequestHandler.handle((UpdateMinimumActiveTxBeginTimeReplicaRequest) request);
+        } else if (request instanceof TxStatePrimaryReplicaRequest) {
+            return processTxStatePrimaryReplicaRequest((TxStatePrimaryReplicaRequest) request);
         }
 
         // Unknown request.
@@ -1654,7 +1643,9 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
 
         replicaTxFinishMarker.markFinished(request.txId(), request.commit() ? COMMITTED : ABORTED, request.commitTimestamp());
 
-        return awaitCleanupReadyFutures(request.txId(), request.commit())
+        CleanupContext resources = partitionInflights.lockForCleanup(request.txId());
+
+        return awaitCleanupReadyFutures(request.txId(), resources)
                 .thenApply(res -> {
                     if (res.shouldApplyWriteIntent()) {
                         CompletableFuture<WriteIntentSwitchReplicatedInfo> commandReplicatedFuture =
@@ -1664,19 +1655,29 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
                     } else {
                         return new ReplicaResult(writeIntentSwitchReplicatedInfoFor(request), null);
                     }
+                }).whenComplete((result, error) -> {
+                    if (error == null) {
+                        completeLocalTxCleanup(request.txId(), resources);
+                    }
                 });
     }
 
     private CompletableFuture<ReplicaResult> processTableWriteIntentSwitchAction(TableWriteIntentSwitchReplicaRequest request) {
         assert nodeProperties.colocationEnabled() : request;
 
-        return awaitCleanupReadyFutures(request.txId(), request.commit())
+        CleanupContext resources = partitionInflights.lockForCleanup(request.txId());
+
+        return awaitCleanupReadyFutures(request.txId(), resources)
                 .thenApply(res -> {
                     if (res.shouldApplyWriteIntent()) {
                         applyWriteIntentSwitchCommandLocally(request);
                     }
 
                     return new ReplicaResult(res, null);
+                }).whenComplete((result, error) -> {
+                    if (error == null) {
+                        completeLocalTxCleanup(request.txId(), resources);
+                    }
                 });
     }
 
@@ -1684,42 +1685,21 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         return new WriteIntentSwitchReplicatedInfo(request.txId(), replicationGroupId);
     }
 
-    private CompletableFuture<FuturesCleanupResult> awaitCleanupReadyFutures(UUID txId, boolean commit) {
-        List<CompletableFuture<?>> txUpdateFutures = new ArrayList<>();
-        List<CompletableFuture<?>> txReadFutures = new ArrayList<>();
-
-        AtomicBoolean forceCleanup = new AtomicBoolean(true);
-
-        txCleanupReadyFutures.compute(txId, (id, txOps) -> {
-            if (txOps == null) {
-                return null;
-            }
-
-            // Cleanup futures (both read and update) are empty in two cases:
-            // - there were no actions in the transaction
-            // - write intent switch is being executed on the new primary (the primary has changed after write intent appeared)
-            // Both cases are expected to happen extremely rarely so we are fine to force the write intent switch.
-
-            // The reason for the forced switch is that otherwise write intents would not be switched (if there is no volatile state and
-            // FuturesCleanupResult.hadUpdateFutures() returns false).
-            forceCleanup.set(txOps.futures.isEmpty());
-
-            txOps.futures.forEach((opType, futures) -> {
-                if (opType.isRwRead()) {
-                    txReadFutures.addAll(futures.values());
-                } else {
-                    txUpdateFutures.addAll(futures.values());
-                }
-            });
-
-            txOps.futures.clear();
-
-            return null;
-        });
-
-        return allOfFuturesExceptionIgnored(txUpdateFutures, commit, txId)
-                .thenCompose(v -> allOfFuturesExceptionIgnored(txReadFutures, commit, txId))
-                .thenApply(v -> new FuturesCleanupResult(!txReadFutures.isEmpty(), !txUpdateFutures.isEmpty(), forceCleanup.get()));
+    private CompletableFuture<FuturesCleanupResult> awaitCleanupReadyFutures(UUID txId, @Nullable CleanupContext ctx) {
+        TxStateMeta state = txManager.stateMeta(txId);
+        if (state != null && state.txState() == ABORTED) {
+            // Admission is already closed by lockForCleanup and the final transaction state.
+            // Completing waiters here must not execute their continuations inside map.compute.
+            lockManager.failAllWaiters(txId, new TransactionException(
+                    TX_ALREADY_FINISHED_ERR, "Cannot acquire a lock because the transaction is already finished [txId=" + txId + ']',
+                    state.lastException()
+            ));
+        }
+        if (ctx == null) {
+            return completedFuture(new FuturesCleanupResult(false, false, true));
+        }
+        return ctx.finishFut.thenApplyAsync(v -> new FuturesCleanupResult(ctx.hasReads, ctx.hasWrites, false),
+                txManager.writeIntentSwitchExecutor());
     }
 
     private CompletableFuture<WriteIntentSwitchReplicatedInfo> applyWriteIntentSwitchCommandLocallyAndToGroup(
@@ -1778,16 +1758,6 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
      * @param txId Transaction id.
      * @return The future completes when all futures in passed list are completed.
      */
-    private static CompletableFuture<Void> allOfFuturesExceptionIgnored(List<CompletableFuture<?>> txFutures, boolean commit, UUID txId) {
-        return allOf(txFutures.toArray(new CompletableFuture<?>[0]))
-                .exceptionally(e -> {
-                    assert !commit :
-                            "Transaction is committing, but an operation has completed with exception [txId=" + txId
-                                    + ", err=" + e.getMessage() + ']';
-
-                    return null;
-                });
-    }
 
     private void releaseTxLocks(UUID txId) {
         lockManager.releaseAll(txId);
@@ -1865,7 +1835,6 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
      * Appends an operation to prevent the race between commit/rollback and the operation execution.
      *
      * @param txId Transaction id.
-     * @param opId Operation id.
      * @param cmdType Command type.
      * @param full {@code True} if a full transaction and can be immediately committed.
      * @param op Operation closure.
@@ -1873,42 +1842,25 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
      */
     private <T> CompletableFuture<T> appendTxCommand(
             UUID txId,
-            OperationId opId,
             RequestType cmdType,
             boolean full,
             Supplier<CompletableFuture<T>> op
     ) {
-        if (full) {
-            return op.get().whenComplete((v, th) -> {
-                // Fast unlock.
-                releaseTxLocks(txId);
+        CleanupContext ctx = partitionInflights.addInflight(txId, participant -> {
+            var admitted = new AtomicBoolean();
+            txManager.updateTxMeta(txId, state -> {
+                if (state != null && !isFinalState(state.txState()) && state.txState() != FINISHING) {
+                    if (!participant.registered) {
+                        txManager.registerLocalTxResources(txId, participant);
+                        participant.registered = true;
+                    }
+                    admitted.set(true);
+                }
+                return state;
             });
-        }
-
-        var cleanupReadyFut = new CompletableFuture<Void>();
-
-        txCleanupReadyFutures.compute(txId, (id, txOps) -> {
-            // First check whether the transaction has already been finished.
-            // And complete cleanupReadyFut with exception if it is the case.
-            TxStateMeta txStateMeta = txManager.stateMeta(txId);
-
-            if (txStateMeta == null || isFinalState(txStateMeta.txState()) || txStateMeta.txState() == FINISHING) {
-                cleanupReadyFut.completeExceptionally(new Exception());
-
-                return txOps;
-            }
-
-            // Otherwise collect cleanupReadyFut in the transaction's futures.
-            if (txOps == null) {
-                txOps = new TxCleanupReadyFutureList();
-            }
-
-            txOps.futures.computeIfAbsent(cmdType, type -> new HashMap<>()).put(opId, cleanupReadyFut);
-
-            return txOps;
-        });
-
-        if (cleanupReadyFut.isCompletedExceptionally()) {
+            return admitted.get();
+        }, cmdType);
+        if (ctx == null) {
             TxStateMeta txStateMeta = txManager.stateMeta(txId);
 
             TxState txState = txStateMeta == null ? null : txStateMeta.txState();
@@ -1918,37 +1870,43 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
 
             return failedFuture(new TransactionException(
                     isFinishedDueToTimeout ? TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR : TX_ALREADY_FINISHED_ERR,
-                    "Transaction is already finished txId=[" + txId + ", txState=" + txState + "]."
+                    "Transaction is already finished txId=[" + txId + ", txState=" + txState + "].",
+                    txStateMeta == null ? null : txStateMeta.lastException()
             ));
         }
 
-        CompletableFuture<T> fut = op.get();
-
-        fut.whenComplete((v, th) -> {
-            if (th != null) {
-                cleanupReadyFut.completeExceptionally(th);
-            } else {
-                if (v instanceof ReplicaResult) {
-                    ReplicaResult res = (ReplicaResult) v;
-
-                    if (res.applyResult().replicationFuture() != null) {
-                        res.applyResult().replicationFuture().whenComplete((v0, th0) -> {
-                            if (th0 != null) {
-                                cleanupReadyFut.completeExceptionally(th0);
-                            } else {
-                                cleanupReadyFut.complete(null);
-                            }
-                        });
-                    } else {
-                        cleanupReadyFut.complete(null);
+        try {
+            // Registration counts this operation until replication completes. Cleanup closes admission
+            // and waits for this counter, so execution does not need to run inside map.compute.
+            CompletableFuture<T> fut = ctx.finishFut == null ? op.get()
+                    : failedFuture(new TransactionException(TX_ALREADY_FINISHED_ERR, "Cleanup started [txId=" + txId + ']'));
+            CompletableFuture<Void> applied = fut.thenCompose(value -> {
+                if (value instanceof ReplicaResult) {
+                    CompletableFuture<?> replication = ((ReplicaResult) value).applyResult().replicationFuture();
+                    if (replication != null) {
+                        return replication.thenApply(unused -> null);
                     }
-                } else {
-                    cleanupReadyFut.complete(null);
                 }
+                return nullCompletedFuture();
+            });
+            CompletableFuture<Void> released = applied.whenComplete((unused, error) -> {
+                PartitionInflights.removeInflight(ctx);
+                if (full) {
+                    releaseTxLocks(txId);
+                    completeLocalTxCleanup(txId, ctx);
+                    txManager.updateTxMeta(txId, ignored -> null);
+                }
+            });
+            return full ? released.thenCompose(unused -> fut) : fut;
+        } catch (Throwable error) {
+            PartitionInflights.removeInflight(ctx);
+            if (full) {
+                releaseTxLocks(txId);
+                completeLocalTxCleanup(txId, ctx);
+                txManager.updateTxMeta(txId, ignored -> null);
             }
-        });
-
-        return fut;
+            return failedFuture(error);
+        }
     }
 
     /**
@@ -2001,11 +1959,11 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
 
                 return inBusyLockAsync(busyLock, () ->
                         resolveWriteIntentReadability(writeIntent, ts)
-                                .thenApply(writeIntentReadable ->
+                                .thenApply(wiResolutionResult ->
                                         inBusyLock(busyLock, () -> {
                                             metrics.onRead(true);
 
-                                            if (writeIntentReadable) {
+                                            if (wiResolutionResult.writeIntentReadable) {
                                                 return findAny(writeIntents, wi -> !wi.isEmpty()).map(ReadResult::binaryRow).orElse(null);
                                             } else {
                                                 for (ReadResult wi : writeIntents) {
@@ -2091,9 +2049,8 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
             HybridTimestamp lwm = lowWatermark.getLowWatermark();
 
             if (lwm != null && opStartTimestamp.compareTo(lwm) < 0) {
-                throw new IgniteInternalException(
-                        TX_READ_ONLY_TOO_OLD_ERR,
-                        "Attempted to read data below the garbage collection watermark: [readTimestamp={}, gcTimestamp={}]",
+                throw new OutdatedReadOnlyTransactionInternalException(
+                        "Attempted to read data below the garbage collection watermark",
                         opStartTimestamp,
                         lowWatermark.getLowWatermark());
             }
@@ -2521,6 +2478,204 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         }
     }
 
+    private CompletableFuture<TransactionMeta> processTxStatePrimaryReplicaRequest(TxStatePrimaryReplicaRequest request) {
+        UUID txId = request.txId();
+
+        TxStateMeta txMeta = txManager.stateMeta(txId);
+
+        if (txMeta != null) {
+            if (isFinalState(txMeta.txState())) {
+                return completedFuture(txMeta);
+            } else if (txMeta.txState() == FINISHING) {
+                return castToFinishing(txId, txMeta).txFinishFuture();
+            }
+        }
+
+        return completedFuture(txMetaFromStorage(
+                request.rowId().asRowId(),
+                txId,
+                request.newestCommitTimestamp(),
+                request.readTimestamp()
+        ));
+    }
+
+    /**
+     * On primary replica, we can determine transaction state by checking the storage state having row id, transaction id,
+     * newest commit timestamp known to requesting replica and read timestamp.
+     * Non-primary replica must wait for safe time that is equal to or greater than the read timestamp it provides in the request.
+     * Given this, we can see in the storage doing read with the given read timestamp, and the return result:
+     *
+     * <ul>
+     *   <li>Short path (using {@link MvPartitionStorage#read(RowId, HybridTimestamp)}):
+     *     <ul>
+     *       <li>there is write intent having transaction id of the sought transaction: respond with {@code PENDING};</li>
+     *       <li>
+     *         there is the latest committed version and its timestamp (is greater than the newest commit timestamp from request or
+     *         newest commit timestamp is null), and less than or equal to the read timestamp. This means, the write intent for
+     *         this committed version was created before read timestamp, and requesting replica has seen it, so it is
+     *         committed write intent for sought transaction: respond with {@code COMMITTED}.
+     *       </li>
+     *     </ul>
+     *   </li>
+     *   <li>Otherwise we need to scan the storage. Possible outcomes:
+     *     <ul>
+     *       <li>
+     *         there is committed version and its timestamp (is greater than the newest commit timestamp
+     *         or newest commit timestamp is null) and less than or equal to the read timestamp. This means, the write intent for
+     *         this committed version was created before read timestamp, and requesting replica has seen it, so it is
+     *         committed write intent for sought transaction: respond with {@code COMMITTED};
+     *       </li>
+     *       <li>
+     *         if read timestamp is not {@link ClockService#after(HybridTimestamp, HybridTimestamp)} low watermark or
+     *         newest commit timestamp is not {@link ClockService#after(HybridTimestamp, HybridTimestamp)} low watermark then throw
+     *         {@link OutdatedReadOnlyTransactionInternalException};
+     *       </li>
+     *       <li>
+     *         there is only committed version(s) with timestamp greater than the newest commit timestamp and greater than
+     *         read timestamp. This means that state of the sought transaction is unrecoverable from storage state.
+     *         However, the write intent should be ignored by the requesting replica. Respond with {@code UNKNOWN};
+     *       </li>
+     *       <li>otherwise, if there is any committed version before read timestamp: respond with {@code ABORTED}.</li>
+     *     </ul>
+     *   </li>
+     * </ul>
+     *
+     * @param rowId Row id.
+     * @param txId Transaction id.
+     * @param newestCommitTimestamp Newest commit timestamp known to sender node.
+     * @param readTimestamp Read timestamp.
+     * @return Transaction meta calculated from the storage state.
+     */
+    private TransactionMeta txMetaFromStorage(
+            RowId rowId,
+            UUID txId,
+            @Nullable HybridTimestamp newestCommitTimestamp,
+            HybridTimestamp readTimestamp
+    ) {
+        ReadResult readResult = mvDataStorage.read(rowId, readTimestamp);
+
+        requireNonNull(readResult, "Read result must not be null.");
+
+        if (isWriteIntentBelongingToThisTx(readResult, txId, readTimestamp)) {
+            return builder(PENDING).build();
+        } else if (isNewCommittedVersionBeforeReadTimestamp(readResult, newestCommitTimestamp, readTimestamp)) {
+            return builder(COMMITTED).commitTimestamp(readResult.commitTimestamp()).build();
+        } else {
+            // In this case we can't be sure if the write intent of sought transaction is committed or aborted, scan the storage.
+            // Consider the example:
+            // - wi is created at t1
+            // - read ts is t2
+            // - tx is finished at t3, it may be committed with commit ts t3, but wi is switched at t4
+            // - now is t5
+            // - backup replica waits for safe time >= t2, here on primary we read from storage using t2 and can't see version
+            // modification at t4, because there are two operations: addWrite (at t2) and commitWrite (at t4),
+            // so we need to scan the storage to see all versions up to now. Commit timestamp is checked on the requesting replica.
+            return txMetaFromStorageWithScan(rowId, txId, newestCommitTimestamp, readTimestamp);
+        }
+    }
+
+    private static boolean isWriteIntentBelongingToThisTx(ReadResult rr, UUID txId, @Nullable HybridTimestamp readTimestamp) {
+        return rr.isWriteIntent() && rr.transactionId() != null && rr.transactionId().equals(txId);
+    }
+
+    private static boolean isCommittedVersion(ReadResult rr) {
+        return !rr.isWriteIntent() && rr.commitTimestamp() != null;
+    }
+
+    private static boolean isNewCommittedVersionBeforeReadTimestamp(
+            ReadResult rr,
+            @Nullable HybridTimestamp newestCommitTimestamp,
+            HybridTimestamp readTimestamp
+    ) {
+        return isCommittedVersion(rr)
+                && (newestCommitTimestamp == null || rr.commitTimestamp().longValue() > newestCommitTimestamp.longValue())
+                && rr.commitTimestamp().longValue() <= readTimestamp.longValue();
+    }
+
+    private boolean isReadTimestampOutdated(HybridTimestamp readTimestamp, @Nullable HybridTimestamp newestCommitTimestamp) {
+        HybridTimestamp lwm = lowWatermark.getLowWatermark();
+
+        HybridTimestamp earliestDataAvailableTimestamp =  lwm == null ? HybridTimestamp.MIN_VALUE : lwm;
+
+        return !clockService.after(readTimestamp, earliestDataAvailableTimestamp)
+                || (newestCommitTimestamp != null && !clockService.after(newestCommitTimestamp, earliestDataAvailableTimestamp));
+    }
+
+    private TransactionMeta txMetaFromStorageWithScan(
+            RowId rowId,
+            UUID txId,
+            @Nullable HybridTimestamp newestCommitTimestamp,
+            HybridTimestamp readTimestamp
+    ) {
+        return mvDataStorage.runConsistently(locker -> {
+            locker.lock(rowId);
+
+            ReadResult anyCommittedAfterReadTs = null;
+            ReadResult wi = null;
+
+            try (Cursor<ReadResult> versions = mvDataStorage.scanVersions(rowId)) {
+                for (ReadResult rr : versions) {
+                    if (rr != null && (rr.isWriteIntent() || rr.commitTimestamp() != null)) {
+                        if (rr.isWriteIntent()) {
+                            wi = rr;
+                        } else {
+                            requireNonNull(rr.commitTimestamp(), "Committed read result must have commit timestamp");
+
+                            long commitTs = rr.commitTimestamp().longValue();
+
+                            // newestCommitTimestamp comes from requesting replica and is always less than read timestamp (if not null).
+                            if (newestCommitTimestamp == null || commitTs > newestCommitTimestamp.longValue()) {
+                                if (commitTs <= readTimestamp.longValue()) {
+                                    // This means, the write intent for this committed version was created before read timestamp,
+                                    // and requesting replica has seen it, so this is committed write intent for sought transaction.
+                                    // Commit timestamp is checked on the requesting replica.
+                                    return builder(COMMITTED).commitTimestamp(rr.commitTimestamp()).build();
+                                } else {
+                                    anyCommittedAfterReadTs = rr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (wi != null && isWriteIntentBelongingToThisTx(wi, txId, readTimestamp)) {
+                return builder(PENDING).build();
+            } else if (isReadTimestampOutdated(readTimestamp, newestCommitTimestamp)) {
+                // In this case we can't be sure about anything that happened before read timestamp.
+                throw new OutdatedReadOnlyTransactionInternalException(readTimestamp, lowWatermark.getLowWatermark());
+            } else if (anyCommittedAfterReadTs != null) {
+                // This means that state of the sought transaction is unrecoverable from storage state because committed versions don't
+                // contain tx id.
+                // Consider the examples:
+                // Example 1:
+                // - wi created at t1 by tx1
+                // - read ts is t2, backup replica waits for t2
+                // - tx1 is committed at t5, commit ts is t5
+                // - commit write is replicated at t6
+                // - now is t7
+                // - on primary replica, we see committed version with commit ts t5
+                // Example 2:
+                // - wi1 created at t1 by tx1
+                // - read ts is t2, backup replica waits for t2
+                // - tx1 is aborted at t3
+                // - tx2 creates wi2 on primary at t4
+                // - tx2 is committed at t5, commit ts is t5
+                // - commit write is replicated at t6
+                // - now is t7
+                // - on primary replica, we see committed version with commit ts t5
+                // In 1st example tx1 was committed and in 2nd it was aborted but in both examples the state of the storage is the same.
+                // So the state of tx1 is unknown.
+                // However, the write intent should be ignored by the requesting replica because nothing was committed
+                // with commit timestamp less than read timestamp.
+                return txStateMetaUnknown();
+            } else {
+                // These can be only versions known to requesting replica.
+                return builder(ABORTED).build();
+            }
+        });
+    }
+
     private static <T> boolean allElementsAreNull(List<T> list) {
         for (T element : list) {
             if (element != null) {
@@ -2608,7 +2763,13 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
                     );
                 }
 
-                CompletableFuture<UUID> repFut = applyCmdWithExceptionHandling(cmd).thenApply(res -> cmd.txId());
+                CompletableFuture<UUID> repFut = applyCmdWithExceptionHandling(cmd).handle((result, error) -> {
+                    if (error != null) {
+                        throw new org.apache.ignite.internal.tx.DelayedAckException(cmd.txId(),
+                                org.apache.ignite.internal.util.ExceptionUtils.unwrapCause(error));
+                    }
+                    return cmd.txId();
+                });
 
                 return completedFuture(new CommandApplicationResult(null, repFut));
             }
@@ -2741,7 +2902,13 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
                 );
             }
 
-            CompletableFuture<UUID> repFut = applyCmdWithExceptionHandling(cmd).thenApply(res -> cmd.txId());
+            CompletableFuture<UUID> repFut = applyCmdWithExceptionHandling(cmd).handle((result, error) -> {
+                if (error != null) {
+                    throw new org.apache.ignite.internal.tx.DelayedAckException(cmd.txId(),
+                            org.apache.ignite.internal.util.ExceptionUtils.unwrapCause(error));
+                }
+                return cmd.txId();
+            });
 
             return completedFuture(new CommandApplicationResult(null, repFut));
         } else {
@@ -2842,6 +3009,13 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         ReplicationGroupId commitPartitionId = request.commitPartitionId().asReplicationGroupId();
 
         assert commitPartitionId != null : "Commit partition is null [type=" + request.requestType() + ']';
+
+        // TODO https://issues.apache.org/jira/browse/IGNITE-22522 Remove this assert.
+        assert nodeProperties.colocationEnabled() ? commitPartitionId instanceof ZonePartitionId
+                : commitPartitionId instanceof TablePartitionId : "Commit partition id must match colocation mode ["
+                + "requestType=" + request.requestType()
+                + ", commitPartitionId=" + commitPartitionId
+                + ", class=" + commitPartitionId.getClass().getSimpleName() + ']';
 
         switch (request.requestType()) {
             case RW_DELETE_EXACT: {
@@ -3488,16 +3662,15 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
     ) {
         return inBusyLockAsync(busyLock, () ->
                 resolveWriteIntentReadability(readResult, timestamp)
-                        .thenApply(writeIntentReadable ->
+                        .thenApply(wiResolutionResult ->
                                 inBusyLock(busyLock, () -> {
-                                            if (writeIntentReadable) {
+                                            if (wiResolutionResult.writeIntentReadable) {
                                                 // Even though this readResult is still a write intent entry in the storage
                                                 // (therefore it contains txId), we already know it relates to a committed transaction
                                                 // and will be cleaned up by an asynchronous task
                                                 // started in scheduleTransactionRowAsyncCleanup().
                                                 // So it's safe to assume that that this is the latest committed entry.
-                                                HybridTimestamp commitTimestamp =
-                                                        txManager.stateMeta(readResult.transactionId()).commitTimestamp();
+                                                HybridTimestamp commitTimestamp = wiResolutionResult.transactionMeta.commitTimestamp();
 
                                                 return new TimedBinaryRow(readResult.binaryRow(), commitTimestamp);
                                             }
@@ -3561,31 +3734,129 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
      *
      * @param writeIntent Write intent to resolve.
      * @param timestamp Timestamp.
-     * @return The future completes with {@code true} when the transaction is committed and commit time <= read time, {@code false}
-     *         otherwise (whe the transaction is either in progress, or aborted, or committed and commit time > read time).
+     * @return Write intent resolution result, see {@link WriteIntentResolutionResult}.
      */
-    private CompletableFuture<Boolean> resolveWriteIntentReadability(ReadResult writeIntent, @Nullable HybridTimestamp timestamp) {
+    private CompletableFuture<WriteIntentResolutionResult> resolveWriteIntentReadability(
+            ReadResult writeIntent,
+            @Nullable HybridTimestamp timestamp
+    ) {
         UUID txId = writeIntent.transactionId();
 
+        HybridTimestamp now = clockService.current();
+        ReplicaMeta replicaMeta = placementDriver.getCurrentPrimaryReplica(replicationGroupId, now);
+        Long currentConsistencyToken = (replicaMeta == null || !replicaMeta.getLeaseholderId().equals(localNode.id()))
+                ? null
+                : replicaMeta.getStartTime().longValue();
+
+        ReplicationGroupId commitPartitionId = writeIntentCommitPartitionId(writeIntent);
+
         return transactionStateResolver.resolveTxState(
-                        txId,
-                        replicationGroupId(writeIntent.commitTableOrZoneId(), writeIntent.commitPartitionId()),
-                        timestamp)
+                        txStateResolutionParameters()
+                                .txId(txId)
+                                .tableId(tableId)
+                                .commitGroupId(commitPartitionId)
+                                .readTimestamp(timestamp)
+                                .senderGroupId(replicationGroupId)
+                                .senderCurrentConsistencyToken(currentConsistencyToken)
+                                .rowIdAndNewestCommitTimestamp(writeIntent.rowId(), writeIntent.newestCommitTimestamp())
+                                .build()
+                )
                 .thenApply(transactionMeta -> {
+                    boolean writeIntentReadable = canReadFromWriteIntent(txId, transactionMeta, timestamp);
+
                     if (isFinalState(transactionMeta.txState())) {
                         scheduleAsyncWriteIntentSwitch(txId, writeIntent.rowId(), transactionMeta);
+                    } else if (timestamp == null && transactionMeta.txState() == PENDING) {
+                        // If it's resolution by RW txn.
+                        LOG.info(
+                                "Received non-final transaction state after tx state resolution [txId={}, groupId={}, txMeta={}, "
+                                    + "timestamp={}, commitPartId={}, currentConsistencyToken={}, writeIntentReadable={}].",
+                                txId,
+                                replicationGroupId,
+                                transactionMeta,
+                                timestamp,
+                                commitPartitionId,
+                                currentConsistencyToken,
+                                writeIntentReadable
+                        );
                     }
 
-                    return canReadFromWriteIntent(txId, transactionMeta, timestamp);
+                    return new WriteIntentResolutionResult(writeIntentReadable, transactionMeta);
+                })
+                .handle((v, e) -> {
+                    if (e != null) {
+                        Throwable cause = unwrapCause(e);
+
+                        if (cause instanceof PrimaryReplicaChangeDuringWriteIntentResolutionException) {
+                            throw new PrimaryReplicaMissException(
+                                    localNode.name(),
+                                    null,
+                                    localNode.id(),
+                                    null,
+                                    currentConsistencyToken,
+                                    null,
+                                    cause
+                            );
+                        } else {
+                            sneakyThrow(cause);
+                        }
+                    }
+
+                    return v;
                 });
     }
 
-    private ReplicationGroupId replicationGroupId(int tableOrZoneId, int partitionId) {
-        if (nodeProperties.colocationEnabled()) {
-            return new ZonePartitionId(tableOrZoneId, partitionId);
-        } else {
+    private ReplicationGroupId writeIntentCommitPartitionId(ReadResult writeIntent) {
+        int tableOrZoneId = writeIntent.commitTableOrZoneId();
+        int partitionId = writeIntent.commitPartitionId();
+
+        if (!nodeProperties.colocationEnabled()) {
             return new TablePartitionId(tableOrZoneId, partitionId);
         }
+
+        return new ZonePartitionId(writeIntentCommitZoneId(tableOrZoneId), partitionId);
+    }
+
+    private int writeIntentCommitZoneId(int tableOrZoneId) {
+        if (replicationGroupId instanceof ZonePartitionId && tableOrZoneId == replicationGroupId.objectId()) {
+            return tableOrZoneId;
+        }
+
+        Catalog catalog;
+        try {
+            catalog = catalogService.catalog(catalogService.latestCatalogVersion());
+        } catch (CatalogNotFoundException e) {
+            // A newer snapshot may have replaced the selected catalog before the lookup.
+            catalog = catalogService.earliestCatalog();
+        }
+
+        // Zones and tables share a single, increasing ID sequence. If a legacy intent stores a commit table ID,
+        // its zone is invariant across all retained versions, including versions before the table was dropped.
+        for (;;) {
+            if (catalog.zone(tableOrZoneId) != null) {
+                return tableOrZoneId;
+            }
+
+            CatalogTableDescriptor commitTable = catalog.table(tableOrZoneId);
+            if (commitTable != null) {
+                return commitTable.zoneId();
+            }
+
+            int previousVersion = catalog.version() - 1;
+            if (previousVersion < catalogService.earliestCatalogVersion()) {
+                break;
+            }
+
+            try {
+                catalog = catalogService.catalog(previousVersion);
+            } catch (CatalogNotFoundException e) {
+                // Catalog compaction may remove this version and all older versions during the search.
+                break;
+            }
+        }
+
+        // With no retained mapping, keep the original ID so the resolver can still use a locally known final state.
+        return tableOrZoneId;
     }
 
     /**
@@ -3598,7 +3869,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
      *         read time).
      */
     private static Boolean canReadFromWriteIntent(UUID txId, TransactionMeta txMeta, @Nullable HybridTimestamp timestamp) {
-        assert isFinalState(txMeta.txState()) || txMeta.txState() == PENDING
+        assert isFinalState(txMeta.txState()) || txMeta.txState() == PENDING || txMeta.txState() == UNKNOWN
                 : format("Unexpected state defined by write intent resolution [txId={}, txMeta={}].", txId, txMeta);
 
         if (txMeta.txState() == COMMITTED) {
@@ -3606,7 +3877,7 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
 
             return readLatest || txMeta.commitTimestamp().compareTo(timestamp) <= 0;
         } else {
-            // Either ABORTED or PENDING.
+            // Either ABORTED, PENDING or UNKNOWN. When UNKNOWN, write intent is never readable, see state description.
             return false;
         }
     }
@@ -3733,15 +4004,34 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         return toReplicationGroupIdMessage(REPLICA_MESSAGES_FACTORY, groupId);
     }
 
-    /**
-     * Class that stores a list of futures for operations that has happened in a specific transaction. Also, the class has a property
-     * {@code state} that represents a transaction state.
-     */
-    private static class TxCleanupReadyFutureList {
-        /**
-         * Operation type is mapped operation futures.
-         */
-        final Map<RequestType, Map<OperationId, CompletableFuture<?>>> futures = new EnumMap<>(RequestType.class);
+    /** Drain admitted operations before switching local write intents on a former primary. */
+    private CompletableFuture<Void> cleanupLocal(UUID txId, TxStateMeta finalState, CleanupContext ctx) {
+        if (partitionInflights.get(txId) != ctx) {
+            return nullCompletedFuture();
+        }
+        // The outcome is already authoritative; failed operations must exit, not change that outcome.
+        return awaitCleanupReadyFutures(txId, partitionInflights.lockForCleanup(txId))
+                .thenCompose(unused -> txManager.executeWriteIntentSwitchAsync(() -> {
+                    if (!busyLock.enterBusy()) {
+                        // The partition has stopped accepting operations and the captured operations have all exited.
+                        return;
+                    }
+                    try {
+                        storageUpdateHandler.switchWriteIntents(
+                                txId, finalState.txState() == COMMITTED, finalState.commitTimestamp(),
+                                indexIdsAtRwTxBeginTsOrNull(txId)
+                        );
+                    } finally {
+                        busyLock.leaveBusy();
+                    }
+                }))
+                .thenRun(() -> completeLocalTxCleanup(txId, ctx));
+    }
+
+    private void completeLocalTxCleanup(UUID txId, @Nullable CleanupContext resources) {
+        if (resources != null && partitionInflights.erase(txId, resources)) {
+            txManager.unregisterLocalTxResources(txId, resources);
+        }
     }
 
     @Override
@@ -3751,6 +4041,11 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         }
 
         busyLock.block();
+
+        // A stopped partition cannot admit more operations. Retain its registration until admitted work has really exited.
+        // This does not release locks or infer a transaction outcome.
+        partitionInflights.forEach((txId, resources) -> awaitCleanupReadyFutures(txId, partitionInflights.lockForCleanup(txId))
+                .whenComplete((unused, error) -> completeLocalTxCleanup(txId, resources)));
 
         indexBuildingProcessor.onShutdown();
     }
@@ -3900,49 +4195,30 @@ public class PartitionReplicaListener implements ReplicaListener, ReplicaTablePr
         storageUpdateHandler.switchWriteIntents(txId, commit, commitTimestamp, null);
     }
 
-    /**
-     * Operation unique identifier.
-     */
-    private static class OperationId {
-        /** Operation node initiator id. */
-        private UUID initiatorId;
+    @TestOnly
+    public PendingComparableValuesTracker<HybridTimestamp, Void> safeTime() {
+        return safeTime;
+    }
 
-        /** Timestamp. */
-        private long ts;
+    @TestOnly
+    public StorageUpdateHandler storageUpdateHandler() {
+        return storageUpdateHandler;
+    }
 
+    private static class WriteIntentResolutionResult {
         /**
-         * The constructor.
-         *
-         * @param initiatorId Sender node id.
-         * @param ts Timestamp.
+         * This value is assigned with awareness of read timestamp in case of WI resolution by read-only transaction. It is {@code true}
+         * when the transaction is committed and commit time <= read time, {@code false} otherwise (when the transaction
+         * is either in progress, or aborted, or committed and commit time > read time).
          */
-        public OperationId(UUID initiatorId, long ts) {
-            this.initiatorId = initiatorId;
-            this.ts = ts;
-        }
+        private final boolean writeIntentReadable;
 
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
+        /** Transaction meta. */
+        private final TransactionMeta transactionMeta;
 
-            OperationId that = (OperationId) o;
-
-            if (ts != that.ts) {
-                return false;
-            }
-            return initiatorId.equals(that.initiatorId);
-        }
-
-        @Override
-        public int hashCode() {
-            int result = initiatorId.hashCode();
-            result = 31 * result + (int) (ts ^ (ts >>> 32));
-            return result;
+        public WriteIntentResolutionResult(boolean writeIntentReadable, TransactionMeta transactionMeta) {
+            this.writeIntentReadable = writeIntentReadable;
+            this.transactionMeta = transactionMeta;
         }
     }
 }

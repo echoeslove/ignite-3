@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
 import org.apache.ignite.internal.tx.InternalTransaction;
@@ -145,6 +146,19 @@ public class VolatileTxStateMetaStorage {
             Function<Map<ReplicationGroupId, Set<VacuumizableTx>>, CompletableFuture<PersistentTxStateVacuumResult>> persistentVacuumOp,
             ResourceVacuumMetrics resourceVacuumMetrics
     ) {
+        return vacuum(vacuumObservationTimestamp, txnResourceTtl, persistentVacuumOp, resourceVacuumMetrics, (id, meta) -> true);
+    }
+
+    /** Vacuums final states only after local transaction resources have safely drained. */
+    public CompletableFuture<Void> vacuum(
+            long vacuumObservationTimestamp,
+            long txnResourceTtl,
+            // TODO https://issues.apache.org/jira/browse/IGNITE-22522
+            // Should be changed to ZonePartitionId.
+            Function<Map<ReplicationGroupId, Set<VacuumizableTx>>, CompletableFuture<PersistentTxStateVacuumResult>> persistentVacuumOp,
+            ResourceVacuumMetrics resourceVacuumMetrics,
+            BiPredicate<UUID, TxStateMeta> canVacuum
+    ) {
         // TODO https://issues.apache.org/jira/browse/IGNITE-22522
         // Should be changed to ZonePartitionId.
         Map<ReplicationGroupId, Set<VacuumizableTx>> txIds = new HashMap<>();
@@ -161,6 +175,11 @@ public class VolatileTxStateMetaStorage {
                         return null;
                     }
                 } else if (TxState.isFinalState(meta0.txState())) {
+                    if (!canVacuum.test(txId0, meta0)) {
+                        resourceVacuumMetrics.onMarkedForVacuum();
+                        return meta0;
+                    }
+
                     Long initialVacuumObservationTimestamp = meta0.initialVacuumObservationTimestamp();
 
                     Long cleanupCompletionTimestamp = meta0.cleanupCompletionTimestamp();
@@ -204,6 +223,8 @@ public class VolatileTxStateMetaStorage {
                         txStateMap.compute(txId, (k, v) -> {
                             if (v == null) {
                                 return null;
+                            } else if (!canVacuum.test(k, v)) {
+                                return v;
                             } else {
                                 Long cleanupCompletionTs = cleanupCompletionTimestamps.get(txId);
 

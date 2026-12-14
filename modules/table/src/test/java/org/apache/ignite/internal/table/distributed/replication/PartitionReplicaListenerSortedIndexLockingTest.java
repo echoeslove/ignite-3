@@ -106,7 +106,6 @@ import org.apache.ignite.internal.table.distributed.TableSchemaAwareIndexStorage
 import org.apache.ignite.internal.table.distributed.index.IndexMetaStorage;
 import org.apache.ignite.internal.table.distributed.index.IndexUpdateHandler;
 import org.apache.ignite.internal.table.distributed.replicator.PartitionReplicaListener;
-import org.apache.ignite.internal.table.distributed.replicator.TransactionStateResolver;
 import org.apache.ignite.internal.table.impl.DummyInternalTableImpl;
 import org.apache.ignite.internal.table.impl.DummySchemaManagerImpl;
 import org.apache.ignite.internal.table.impl.DummyValidationSchemasSource;
@@ -120,6 +119,7 @@ import org.apache.ignite.internal.tx.TxState;
 import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.impl.HeapLockManager;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
 import org.apache.ignite.internal.tx.impl.WaitDieDeadlockPreventionPolicy;
 import org.apache.ignite.internal.tx.storage.state.test.TestTxStatePartitionStorage;
 import org.apache.ignite.internal.tx.test.TestTransactionIds;
@@ -336,7 +336,10 @@ public class PartitionReplicaListenerSortedIndexLockingTest extends IgniteAbstra
                         .groupId(tablePartitionId(PARTITION_ID))
                         .tableId(TABLE_ID)
                         .enlistmentConsistencyToken(1L)
-                        .commitPartitionId(tablePartitionId(PARTITION_ID))
+                        .commitPartitionId(colocationEnabled()
+                                ? new org.apache.ignite.internal.replicator.message.ReplicaMessagesFactory()
+                                        .zonePartitionIdMessage().zoneId(ZONE_ID).partitionId(PART_ID).build()
+                                : tablePartitionId(PARTITION_ID))
                         .transactionId(TRANSACTION_ID)
                         .schemaVersion(testPk.schemaVersion())
                         .primaryKey(testPk.tupleSlice())
@@ -357,7 +360,10 @@ public class PartitionReplicaListenerSortedIndexLockingTest extends IgniteAbstra
                         .groupId(tablePartitionId(PARTITION_ID))
                         .tableId(TABLE_ID)
                         .enlistmentConsistencyToken(1L)
-                        .commitPartitionId(tablePartitionId(PARTITION_ID))
+                        .commitPartitionId(colocationEnabled()
+                                ? new org.apache.ignite.internal.replicator.message.ReplicaMessagesFactory()
+                                        .zonePartitionIdMessage().zoneId(ZONE_ID).partitionId(PART_ID).build()
+                                : tablePartitionId(PARTITION_ID))
                         .transactionId(TRANSACTION_ID)
                         .schemaVersion(testBinaryRow.schemaVersion())
                         .binaryTuple(testBinaryRow.tupleSlice())
@@ -417,7 +423,10 @@ public class PartitionReplicaListenerSortedIndexLockingTest extends IgniteAbstra
                         .groupId(tablePartitionId(PARTITION_ID))
                         .tableId(TABLE_ID)
                         .enlistmentConsistencyToken(1L)
-                        .commitPartitionId(tablePartitionId(PARTITION_ID))
+                        .commitPartitionId(colocationEnabled()
+                                ? new org.apache.ignite.internal.replicator.message.ReplicaMessagesFactory()
+                                        .zonePartitionIdMessage().zoneId(ZONE_ID).partitionId(PART_ID).build()
+                                : tablePartitionId(PARTITION_ID))
                         .transactionId(TRANSACTION_ID)
                         .schemaVersion(pks.iterator().next().schemaVersion())
                         .primaryKeys(pks.stream().map(BinaryRow::tupleSlice).collect(toList()))
@@ -435,7 +444,10 @@ public class PartitionReplicaListenerSortedIndexLockingTest extends IgniteAbstra
                         .groupId(tablePartitionId(PARTITION_ID))
                         .tableId(TABLE_ID)
                         .enlistmentConsistencyToken(1L)
-                        .commitPartitionId(tablePartitionId(PARTITION_ID))
+                        .commitPartitionId(colocationEnabled()
+                                ? new org.apache.ignite.internal.replicator.message.ReplicaMessagesFactory()
+                                        .zonePartitionIdMessage().zoneId(ZONE_ID).partitionId(PART_ID).build()
+                                : tablePartitionId(PARTITION_ID))
                         .transactionId(TRANSACTION_ID)
                         .schemaVersion(rows.iterator().next().schemaVersion())
                         .binaryTuples(binaryRowsToBuffers(rows))

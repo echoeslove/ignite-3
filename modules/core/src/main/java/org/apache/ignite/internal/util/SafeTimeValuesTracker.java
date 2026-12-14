@@ -38,6 +38,12 @@ public class SafeTimeValuesTracker extends PendingComparableValuesTracker<Hybrid
     /** Class name of the last command, or {@code null} when no command context was supplied. */
     private @Nullable String commandClassName;
 
+    /** Whether the published safe timestamp was set by a command with no data changes. */
+    private boolean updatedBySafeTimeSync;
+
+    /** Last accepted synchronization command whose timestamp was below the published value. */
+    private @Nullable StaleSync lastStaleSync;
+
     public SafeTimeValuesTracker(HybridTimestamp initialValue) {
         super(initialValue);
     }
@@ -56,6 +62,19 @@ public class SafeTimeValuesTracker extends PendingComparableValuesTracker<Hybrid
      * @param command Command, or {@code null} when no command context is available.
      */
     public void update(HybridTimestamp safeTs, long commandIndex, long commandTerm, @Nullable Object command) {
+        applyUpdate(safeTs, commandIndex, commandTerm, command, false);
+    }
+
+    /**
+     * Applies the safe timestamp of an idle synchronization command, which makes no data changes.
+     * Legacy leaders can restart the idle sync stream below a preceding term's idle watermark.
+     * While that stream catches up, keep the published watermark and its waiters unchanged.
+     */
+    public void updateForSafeTimeSync(HybridTimestamp safeTs, long commandIndex, long commandTerm, Object command) {
+        applyUpdate(safeTs, commandIndex, commandTerm, command, true);
+    }
+
+    private void applyUpdate(HybridTimestamp safeTs, long commandIndex, long commandTerm, @Nullable Object command, boolean safeTimeSync) {
         if (!enterBusy()) {
             throw new TrackerClosedException();
         }
@@ -67,6 +86,11 @@ public class SafeTimeValuesTracker extends PendingComparableValuesTracker<Hybrid
 
             // Entries from the same batch receive equal safe timestamps.
             if (comparator.compare(newEntry, current) < 0) {
+                if (safeTimeSync && canIgnoreStaleSync(safeTs, commandIndex, commandTerm)) {
+                    lastStaleSync = new StaleSync(safeTs, commandIndex, commandTerm);
+                    return;
+                }
+
                 throw new IgniteInternalException(INTERNAL_ERR,
                         "Reordering detected: [old=" + current.getKey() + ", new=" + newEntry.get1()
                                 + ", oldIndex=" + this.commandIndex
@@ -80,11 +104,39 @@ public class SafeTimeValuesTracker extends PendingComparableValuesTracker<Hybrid
             this.commandIndex = commandIndex;
             this.commandTerm = commandTerm;
             this.commandClassName = command == null ? null : command.getClass().getName();
+            this.updatedBySafeTimeSync = safeTimeSync;
+            this.lastStaleSync = null;
 
             // Ignite 3.1 also uses this tracker to wait for safe time; keep those readers notified.
             completeWaitersOnUpdate(safeTs, null);
         } finally {
             leaveBusy();
+        }
+    }
+
+    private boolean canIgnoreStaleSync(HybridTimestamp safeTs, long index, long term) {
+        if (!updatedBySafeTimeSync || term <= commandTerm || index <= commandIndex) {
+            return false;
+        }
+
+        StaleSync previous = lastStaleSync;
+        if (previous == null) {
+            return true;
+        }
+
+        return index > previous.index
+                && (term > previous.term || (term == previous.term && safeTs.compareTo(previous.timestamp) >= 0));
+    }
+
+    private static class StaleSync {
+        private final HybridTimestamp timestamp;
+        private final long index;
+        private final long term;
+
+        private StaleSync(HybridTimestamp timestamp, long index, long term) {
+            this.timestamp = timestamp;
+            this.index = index;
+            this.term = term;
         }
     }
 }

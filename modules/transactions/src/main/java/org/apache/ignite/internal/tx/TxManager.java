@@ -21,13 +21,13 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.hlc.HybridTimestampTracker;
 import org.apache.ignite.internal.manager.IgniteComponent;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
-import org.apache.ignite.internal.replicator.TablePartitionId;
 import org.apache.ignite.internal.tx.impl.EnlistedPartitionGroup;
 import org.apache.ignite.internal.tx.metrics.ResourceVacuumMetrics;
 import org.jetbrains.annotations.Nullable;
@@ -37,6 +37,11 @@ import org.jetbrains.annotations.TestOnly;
  * A transaction manager.
  */
 public interface TxManager extends IgniteComponent {
+    /** Whether explicit transactions must enlist all partitions through their coordinator. */
+    default boolean requiresCoordinatorEnlistment() {
+        return false;
+    }
+
     /**
      * Starts an implicit read-write transaction coordinated by a local node.
      *
@@ -117,7 +122,9 @@ public interface TxManager extends IgniteComponent {
      *
      * @return Remote transaction.
      */
-    InternalTransaction beginRemote(UUID txId, TablePartitionId commitPartId, UUID coord, long token, long timeout, Consumer<Throwable> cb);
+    InternalTransaction beginRemote(
+            UUID txId, ReplicationGroupId commitPartId, UUID coord, long token, long timeout, Consumer<Throwable> cb
+    );
 
     /**
      * Returns a transaction state meta.
@@ -137,6 +144,12 @@ public interface TxManager extends IgniteComponent {
     @Nullable
     <T extends TxStateMeta> T updateTxMeta(UUID txId, Function<@Nullable TxStateMeta, TxStateMeta> updater);
 
+    /** Registers partition resources while holding the transaction metadata update lock. */
+    void registerLocalTxResources(UUID txId, LocalTxCleanup participant);
+
+    /** Removes a partition resource registration after its operations and cleanup have finished. */
+    void unregisterLocalTxResources(UUID txId, LocalTxCleanup participant);
+
     /**
      * Returns lock manager.
      *
@@ -153,6 +166,9 @@ public interface TxManager extends IgniteComponent {
      * @return Future that completes once the write intent switch action finishes.
      */
     CompletableFuture<Void> executeWriteIntentSwitchAsync(Runnable runnable);
+
+    /** Executor for partition cleanup continuations. */
+    Executor writeIntentSwitchExecutor();
 
     /**
      * Finishes a one-phase committed transaction. This method doesn't contain any distributed communication.
@@ -239,6 +255,24 @@ public interface TxManager extends IgniteComponent {
      * @return Completable future of Void.
      */
     CompletableFuture<Void> cleanup(ReplicationGroupId commitPartitionId, String node, UUID txId);
+
+    /**
+     * Sends recovery cleanup preserving the resolved commit outcome and timestamp.
+     *
+     * @param commitPartitionId Commit partition id.
+     * @param node Target node name.
+     * @param txId Transaction id.
+     * @param commit Whether the transaction committed.
+     * @param commitTimestamp Commit timestamp, or null for an aborted transaction.
+     * @return Cleanup response future.
+     */
+    CompletableFuture<Void> cleanup(
+            ReplicationGroupId commitPartitionId,
+            String node,
+            UUID txId,
+            boolean commit,
+            @Nullable HybridTimestamp commitTimestamp
+    );
 
     /**
      * Locally vacuums no longer needed transactional resources, like txnState both persistent and volatile.

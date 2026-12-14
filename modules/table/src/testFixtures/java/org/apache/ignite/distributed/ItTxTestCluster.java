@@ -100,7 +100,7 @@ import org.apache.ignite.internal.network.InternalClusterNode;
 import org.apache.ignite.internal.network.NodeFinder;
 import org.apache.ignite.internal.network.StaticNodeFinder;
 import org.apache.ignite.internal.network.utils.ClusterServiceTestUtils;
-import org.apache.ignite.internal.partition.replicator.ReplicaTableProcessor;
+import org.apache.ignite.internal.partition.replicator.PartitionReplicaLifecycleManager.TablePartitionReplicaProcessorFactory;
 import org.apache.ignite.internal.partition.replicator.ZonePartitionReplicaListener;
 import org.apache.ignite.internal.partition.replicator.network.PartitionReplicationMessageGroup;
 import org.apache.ignite.internal.partition.replicator.raft.ZonePartitionRaftListener;
@@ -119,7 +119,6 @@ import org.apache.ignite.internal.raft.RaftGroupOptionsConfigurer;
 import org.apache.ignite.internal.raft.TestLozaFactory;
 import org.apache.ignite.internal.raft.client.TopologyAwareRaftGroupServiceFactory;
 import org.apache.ignite.internal.raft.configuration.RaftConfiguration;
-import org.apache.ignite.internal.raft.service.RaftCommandRunner;
 import org.apache.ignite.internal.raft.service.RaftGroupListener;
 import org.apache.ignite.internal.raft.service.RaftGroupService;
 import org.apache.ignite.internal.raft.storage.LogStorageFactory;
@@ -162,7 +161,6 @@ import org.apache.ignite.internal.table.distributed.index.IndexUpdateHandler;
 import org.apache.ignite.internal.table.distributed.raft.MinimumRequiredTimeCollectorService;
 import org.apache.ignite.internal.table.distributed.raft.PartitionListener;
 import org.apache.ignite.internal.table.distributed.replicator.PartitionReplicaListener;
-import org.apache.ignite.internal.table.distributed.replicator.TransactionStateResolver;
 import org.apache.ignite.internal.table.distributed.schema.ConstantSchemaVersions;
 import org.apache.ignite.internal.table.distributed.schema.ThreadLocalPartitionCommandsMarshaller;
 import org.apache.ignite.internal.table.distributed.storage.InternalTableImpl;
@@ -176,12 +174,15 @@ import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.internal.tx.configuration.TransactionConfiguration;
 import org.apache.ignite.internal.tx.impl.HeapLockManager;
 import org.apache.ignite.internal.tx.impl.IgniteTransactionsImpl;
+import org.apache.ignite.internal.tx.impl.PlacementDriverHelper;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
 import org.apache.ignite.internal.tx.impl.ResourceVacuumManager;
 import org.apache.ignite.internal.tx.impl.TransactionIdGenerator;
 import org.apache.ignite.internal.tx.impl.TransactionInflights;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
 import org.apache.ignite.internal.tx.impl.TxManagerImpl;
 import org.apache.ignite.internal.tx.impl.TxMessageSender;
+import org.apache.ignite.internal.tx.impl.TxRecoveryEngine;
 import org.apache.ignite.internal.tx.message.TxMessageGroup;
 import org.apache.ignite.internal.tx.storage.state.TxStatePartitionStorage;
 import org.apache.ignite.internal.tx.storage.state.TxStateStorage;
@@ -722,13 +723,21 @@ public class ItTxTestCluster {
                                 clockServices.get(assignment)
                         );
 
+                TxRecoveryEngine txRecoveryEngine = new TxRecoveryEngine(
+                        txManagers.get(assignment),
+                        clusterServices.get(assignment).topologyService()
+                );
+
                 var transactionStateResolver = new TransactionStateResolver(
                         txManagers.get(assignment),
                         clockServices.get(assignment),
                         nodeResolver,
                         clusterServices.get(assignment).messagingService(),
-                        placementDriver,
-                        txMessageSender
+                        new PlacementDriverHelper(placementDriver, clockServices.get(assignment)),
+                        txMessageSender,
+                        txRecoveryEngine,
+                        new Lazy<>(() -> mock(InternalClusterNode.class)),
+                        Runnable::run
                 );
                 transactionStateResolver.start();
 
@@ -974,6 +983,9 @@ public class ItTxTestCluster {
             RemotelyTriggeredResourceRegistry resourcesRegistry,
             SchemaRegistry schemaRegistry
     ) {
+        TxMessageSender txMessageSender = new TxMessageSender(clusterServices.get(assignment).messagingService(),
+                replicaServices.get(assignment), clockService);
+        var txRecoveryEngine = new TxRecoveryEngine(txManager, clusterNodeResolver);
         if (colocationEnabled()) {
             var nodeSpecificZonePartitionReplicaListeners = zonePartitionReplicaListeners.computeIfAbsent(assignment, k -> new HashMap<>());
 
@@ -987,16 +999,20 @@ public class ItTxTestCluster {
                             schemaSyncService,
                             catalogService,
                             placementDriver,
+                            new PlacementDriverHelper(placementDriver, clockService),
                             clusterNodeResolver,
                             raftClient,
                             new NoOpFailureManager(),
                             new SystemPropertiesNodeProperties(),
                             localNode,
-                            partitionId
+                            partitionId,
+                            transactionStateResolver,
+                            txMessageSender,
+                            txRecoveryEngine
                     )
             );
 
-            Function<RaftCommandRunner, ReplicaTableProcessor> createReplicaListener = raftGroupService -> newReplicaListener(
+            TablePartitionReplicaProcessorFactory createReplicaListener = (raftGroupService, txStateResolver) -> newReplicaListener(
                     mvDataStorage,
                     (RaftGroupService) raftGroupService,
                     txManager,
@@ -1199,6 +1215,8 @@ public class ItTxTestCluster {
      * Shutdowns all cluster nodes after each test.
      */
     public void shutdownCluster() {
+        LOG.info("Cluster shutdown begin");
+
         assertThat(stopAsync(new ComponentContext(), cluster), willCompleteSuccessfully());
 
         if (client != null) {
@@ -1364,12 +1382,15 @@ public class ItTxTestCluster {
                 clientClockService,
                 nodeResolver,
                 client.messagingService(),
-                placementDriver,
+                new PlacementDriverHelper(placementDriver, clientClockService),
                 new TxMessageSender(
                         client.messagingService(),
                         clientReplicaSvc,
                         clientClockService
-                )
+                ),
+                new TxRecoveryEngine(clientTxManager, client.topologyService()),
+                new Lazy<>(() -> mock(InternalClusterNode.class)),
+                Runnable::run
         );
 
         clientTxStateResolver.start();

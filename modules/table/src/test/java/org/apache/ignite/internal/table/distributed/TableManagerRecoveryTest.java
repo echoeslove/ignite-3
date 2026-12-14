@@ -120,6 +120,7 @@ import org.apache.ignite.internal.raft.client.TopologyAwareRaftGroupService;
 import org.apache.ignite.internal.raft.service.RaftGroupService;
 import org.apache.ignite.internal.replicator.Replica;
 import org.apache.ignite.internal.replicator.ReplicaManager;
+import org.apache.ignite.internal.replicator.ReplicaService;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
 import org.apache.ignite.internal.replicator.configuration.ReplicationConfiguration;
 import org.apache.ignite.internal.schema.AlwaysSyncedSchemaSyncService;
@@ -239,7 +240,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
         createIndex(TABLE_NAME, INDEX_NAME);
 
         verify(mvTableStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).createMvPartition(anyInt());
-        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getOrCreatePartitionStorage(anyInt());
+        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getPartitionStorage(anyInt());
         clearInvocations(mvTableStorage);
         clearInvocations(txStateStorage);
 
@@ -257,7 +258,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
         assertEquals(0, tableManager.startedTables().size());
 
         verify(mvTableStorage, never()).createMvPartition(anyInt());
-        verify(txStateStorage, never()).getOrCreatePartitionStorage(anyInt());
+        verify(txStateStorage, never()).getPartitionStorage(anyInt());
 
         // Let's check that the table was deleted.
         verify(dsm.engineByStorageProfile(DEFAULT_STORAGE_PROFILE)).destroyMvTable(eq(tableId));
@@ -272,7 +273,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
         int tableId = catalogManager.activeCatalog(clock.nowLong()).table(DEFAULT_SCHEMA_NAME, TABLE_NAME).id();
 
         verify(mvTableStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).createMvPartition(anyInt());
-        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getOrCreatePartitionStorage(anyInt());
+        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getPartitionStorage(anyInt());
         clearInvocations(mvTableStorage);
         clearInvocations(txStateStorage);
 
@@ -286,7 +287,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
         assertThat(tableManager.startedTables().keySet(), contains(tableId));
 
         verify(mvTableStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).createMvPartition(anyInt());
-        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getOrCreatePartitionStorage(anyInt());
+        verify(txStateStorage, timeout(WAIT_TIMEOUT).times(PARTITIONS)).getPartitionStorage(anyInt());
     }
 
     @Test
@@ -303,7 +304,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
 
         // Table is available after restart.
         verify(mvTableStorage, timeout(WAIT_TIMEOUT).atLeastOnce()).createMvPartition(anyInt());
-        verify(txStateStorage, timeout(WAIT_TIMEOUT).atLeastOnce()).getOrCreatePartitionStorage(anyInt());
+        verify(txStateStorage, timeout(WAIT_TIMEOUT).atLeastOnce()).getPartitionStorage(anyInt());
 
         lowWatermark.updateLowWatermark(clock.now());
 
@@ -450,6 +451,7 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
                 ForkJoinPool.commonPool(),
                 mock(ScheduledExecutorService.class),
                 partitionOperationsExecutor,
+                ForkJoinPool.commonPool(),
                 clockService,
                 placementDriver,
                 schemaSyncService,
@@ -458,7 +460,9 @@ public class TableManagerRecoveryTest extends IgniteAbstractTest {
                 txManager,
                 sm,
                 dsm,
-                outgoingSnapshotManager
+                outgoingSnapshotManager,
+                clusterService.messagingService(),
+                mock(ReplicaService.class)
         ));
 
         tableManager = new TableManager(

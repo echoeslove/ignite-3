@@ -447,6 +447,12 @@ public class ErrorGroups {
 
         /** Operation failed because the transaction is already finished with timeout. */
         public static final int TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR = TX_ERR_GROUP.registerErrorCode((short) 16);
+
+        /** Replication acknowledgement failed after the initial response. */
+        public static final int TX_DELAYED_ACK_ERR = TX_ERR_GROUP.registerErrorCode((short) 17);
+
+        /** Transaction terminated by a competing transaction. Same code as upstream. */
+        public static final int TX_KILLED_ERR = TX_ERR_GROUP.registerErrorCode((short) 18);
     }
 
     /** Replicator error group. */

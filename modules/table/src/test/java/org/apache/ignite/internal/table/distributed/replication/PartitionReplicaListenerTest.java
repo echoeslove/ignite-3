@@ -55,9 +55,12 @@ import static org.apache.ignite.internal.tx.TransactionIds.beginTimestamp;
 import static org.apache.ignite.internal.tx.TxState.ABORTED;
 import static org.apache.ignite.internal.tx.TxState.COMMITTED;
 import static org.apache.ignite.internal.tx.TxState.FINISHING;
+import static org.apache.ignite.internal.tx.TxState.PENDING;
+import static org.apache.ignite.internal.tx.TxState.UNKNOWN;
 import static org.apache.ignite.internal.tx.TxState.checkTransitionCorrectness;
 import static org.apache.ignite.internal.util.ArrayUtils.asList;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
+import static org.apache.ignite.internal.util.IgniteUtils.flatArray;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -124,6 +127,7 @@ import org.apache.ignite.internal.catalog.commands.DefaultValue;
 import org.apache.ignite.internal.catalog.descriptors.CatalogIndexDescriptor;
 import org.apache.ignite.internal.catalog.descriptors.CatalogTableColumnDescriptor;
 import org.apache.ignite.internal.catalog.descriptors.CatalogTableDescriptor;
+import org.apache.ignite.internal.catalog.descriptors.CatalogZoneDescriptor;
 import org.apache.ignite.internal.catalog.events.StartBuildingIndexEventParameters;
 import org.apache.ignite.internal.components.SystemPropertiesNodeProperties;
 import org.apache.ignite.internal.configuration.testframework.ConfigurationExtension;
@@ -134,6 +138,7 @@ import org.apache.ignite.internal.hlc.HybridClock;
 import org.apache.ignite.internal.hlc.HybridClockImpl;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.hlc.TestClockService;
+import org.apache.ignite.internal.lang.IgniteBiTuple;
 import org.apache.ignite.internal.lowwatermark.LowWatermark;
 import org.apache.ignite.internal.network.ClusterNodeImpl;
 import org.apache.ignite.internal.network.ClusterNodeResolver;
@@ -166,7 +171,6 @@ import org.apache.ignite.internal.partition.replicator.schema.FullTableSchema;
 import org.apache.ignite.internal.partition.replicator.schema.ValidationSchemasSource;
 import org.apache.ignite.internal.partition.replicator.schemacompat.IncompatibleSchemaVersionException;
 import org.apache.ignite.internal.partition.replicator.schemacompat.InternalSchemaVersionMismatchException;
-import org.apache.ignite.internal.placementdriver.PlacementDriver;
 import org.apache.ignite.internal.placementdriver.TestPlacementDriver;
 import org.apache.ignite.internal.placementdriver.TestReplicaMetaImpl;
 import org.apache.ignite.internal.raft.Command;
@@ -175,6 +179,7 @@ import org.apache.ignite.internal.raft.service.LeaderWithTerm;
 import org.apache.ignite.internal.raft.service.RaftGroupService;
 import org.apache.ignite.internal.replicator.ReplicaResult;
 import org.apache.ignite.internal.replicator.ReplicaService;
+import org.apache.ignite.internal.replicator.ReplicationGroupId;
 import org.apache.ignite.internal.replicator.TablePartitionId;
 import org.apache.ignite.internal.replicator.ZonePartitionId;
 import org.apache.ignite.internal.replicator.configuration.ReplicationConfiguration;
@@ -225,7 +230,6 @@ import org.apache.ignite.internal.table.distributed.index.MetaIndexStatus;
 import org.apache.ignite.internal.table.distributed.index.MetaIndexStatusChange;
 import org.apache.ignite.internal.table.distributed.replicator.PartitionReplicaListener;
 import org.apache.ignite.internal.table.distributed.replicator.StaleTransactionOperationException;
-import org.apache.ignite.internal.table.distributed.replicator.TransactionStateResolver;
 import org.apache.ignite.internal.table.impl.DummyInternalTableImpl;
 import org.apache.ignite.internal.table.impl.DummySchemaManagerImpl;
 import org.apache.ignite.internal.table.metrics.TableMetricSource;
@@ -234,7 +238,9 @@ import org.apache.ignite.internal.testframework.WithSystemProperty;
 import org.apache.ignite.internal.tostring.IgniteToStringInclude;
 import org.apache.ignite.internal.tostring.S;
 import org.apache.ignite.internal.tx.IncompatibleSchemaAbortException;
+import org.apache.ignite.internal.tx.LocalTxCleanup;
 import org.apache.ignite.internal.tx.LockManager;
+import org.apache.ignite.internal.tx.OutdatedReadOnlyTransactionInternalException;
 import org.apache.ignite.internal.tx.TransactionMeta;
 import org.apache.ignite.internal.tx.TransactionResult;
 import org.apache.ignite.internal.tx.TxManager;
@@ -245,8 +251,11 @@ import org.apache.ignite.internal.tx.UpdateCommandResult;
 import org.apache.ignite.internal.tx.configuration.TransactionConfiguration;
 import org.apache.ignite.internal.tx.impl.EnlistedPartitionGroup;
 import org.apache.ignite.internal.tx.impl.HeapLockManager;
+import org.apache.ignite.internal.tx.impl.PlacementDriverHelper;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
 import org.apache.ignite.internal.tx.impl.TxMessageSender;
+import org.apache.ignite.internal.tx.impl.TxRecoveryEngine;
 import org.apache.ignite.internal.tx.impl.WaitDieDeadlockPreventionPolicy;
 import org.apache.ignite.internal.tx.message.PartitionEnlistmentMessage;
 import org.apache.ignite.internal.tx.message.TransactionMetaMessage;
@@ -254,6 +263,7 @@ import org.apache.ignite.internal.tx.message.TxFinishReplicaRequest;
 import org.apache.ignite.internal.tx.message.TxMessagesFactory;
 import org.apache.ignite.internal.tx.message.TxStateCommitPartitionRequest;
 import org.apache.ignite.internal.tx.message.TxStateCoordinatorRequest;
+import org.apache.ignite.internal.tx.message.TxStatePrimaryReplicaRequest;
 import org.apache.ignite.internal.tx.message.TxStateResponse;
 import org.apache.ignite.internal.tx.message.WriteIntentSwitchReplicaRequest;
 import org.apache.ignite.internal.tx.storage.state.test.TestTxStatePartitionStorage;
@@ -406,6 +416,9 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
     private TxManager txManager;
 
     @Mock
+    private ReplicaService replicaService;
+
+    @Mock
     private TopologyService topologySrv;
 
     @Mock
@@ -513,6 +526,7 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
 
     @BeforeEach
     public void beforeTest() {
+        lenient().when(txManager.writeIntentSwitchExecutor()).thenReturn(Runnable::run);
         doAnswer(invocation -> {
             catalogServiceEventProducer.listen(invocation.getArgument(0), invocation.getArgument(1));
 
@@ -655,22 +669,25 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
             }
         };
 
+        placementDriver = spy(new TestPlacementDriver(localNode));
+
         transactionStateResolver = new TransactionStateResolver(
                 txManager,
                 clockService,
                 clusterNodeResolver,
                 messagingService,
-                mock(PlacementDriver.class),
+                new PlacementDriverHelper(placementDriver, clockService),
                 new TxMessageSender(
                         messagingService,
-                        mock(ReplicaService.class),
+                        replicaService,
                         clockService
-                )
+                ),
+                new TxRecoveryEngine(txManager, mock(ClusterNodeResolver.class)),
+                new Lazy<>(() -> mock(InternalClusterNode.class)),
+                Runnable::run
         );
 
         transactionStateResolver.start();
-
-        placementDriver = spy(new TestPlacementDriver(localNode));
 
         partitionReplicaListener = new PartitionReplicaListener(
                 testMvPartitionStorage,
@@ -764,6 +781,7 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
     @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
     // TODO https://issues.apache.org/jira/browse/IGNITE-22522 Remove this test when zone colocation will be the only implementation.
     public void testTxStateReplicaRequestEmptyState() throws Exception {
+        when(txManager.cleanup(any(), any(String.class), any(), anyBoolean(), any())).thenReturn(nullCompletedFuture());
         doAnswer(invocation -> {
             UUID txId = invocation.getArgument(6);
 
@@ -779,10 +797,14 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
             return nullCompletedFuture();
         }).when(txManager).finish(any(), any(), anyBoolean(), anyBoolean(), anyBoolean(), any(), any());
 
-        CompletableFuture<ReplicaResult> fut = partitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+        CompletableFuture<ReplicaResult> fut = partitionReplicaListener.invoke(TX_MESSAGES_FACTORY.txStateCommitPartitionRequestV2()
                 .groupId(tablePartitionIdMessage(grpId))
                 .txId(newTxId())
                 .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(PART_ID).uuid(UUID.randomUUID()).build())
+                .tableId(TABLE_ID)
+                .senderGroupId(tablePartitionIdMessage(grpId))
+                .senderCurrentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
                 .build(), UUID.randomUUID());
 
         TransactionMeta txMeta = (TransactionMeta) fut.get(1, TimeUnit.SECONDS).result();
@@ -814,6 +836,23 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
         assertEquals(COMMITTED, txMeta.txState());
         assertNotNull(txMeta.commitTimestamp());
         assertTrue(readTimestamp.compareTo(txMeta.commitTimestamp()) > 0);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void legacyCommitStateRequestWithoutMetadataDoesNotAbort() {
+        UUID txId = newTxId();
+        var request = TX_MESSAGES_FACTORY.txStateCommitPartitionRequest()
+                .groupId(tablePartitionIdMessage(grpId))
+                .txId(txId)
+                .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .build();
+
+        CompletableFuture<ReplicaResult> result = partitionReplicaListener.invoke(request, localNode.id());
+
+        assertThat(result, willSucceedFast());
+        assertEquals(PENDING, ((TransactionMeta) result.join().result()).txState());
+        verify(txManager, never()).finish(any(), any(), anyBoolean(), anyBoolean(), anyBoolean(), any(), eq(txId));
     }
 
     @CartesianTest
@@ -1042,6 +1081,99 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
         BinaryRow binaryRow = (BinaryRow) fut.get(1, TimeUnit.SECONDS).result();
 
         assertNull(binaryRow);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
+    void resolvesLegacyWriteIntentUsingTheCommitTablesZone() {
+        int commitTableId = 41;
+        var expectedCommitPartition = new ZonePartitionId(23, 7);
+        CatalogTableDescriptor commitTable = mock(CatalogTableDescriptor.class);
+        when(commitTable.zoneId()).thenReturn(expectedCommitPartition.zoneId());
+        when(catalog.table(commitTableId)).thenReturn(commitTable);
+
+        assertResolvesPersistedWriteIntent(commitTableId, expectedCommitPartition);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
+    void resolvesLegacyWriteIntentAfterTheCommitTableWasDropped() {
+        int commitTableId = 41;
+        var expectedCommitPartition = new ZonePartitionId(23, 7);
+        CatalogTableDescriptor commitTable = mock(CatalogTableDescriptor.class);
+        when(commitTable.zoneId()).thenReturn(expectedCommitPartition.zoneId());
+
+        Catalog historicalCatalog = mock(Catalog.class);
+        when(historicalCatalog.table(commitTableId)).thenReturn(commitTable);
+        when(catalogService.catalog(2)).thenReturn(historicalCatalog);
+        when(catalogService.earliestCatalogVersion()).thenReturn(2);
+        when(catalogService.latestCatalogVersion()).thenReturn(3);
+        when(catalog.version()).thenReturn(3);
+        when(catalog.table(commitTableId)).thenReturn(null);
+
+        assertResolvesPersistedWriteIntent(commitTableId, expectedCommitPartition);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
+    void resolvesLegacyWriteIntentWhenTheSelectedCatalogWasCompacted() {
+        int commitTableId = 41;
+        var expectedCommitPartition = new ZonePartitionId(23, 7);
+        CatalogTableDescriptor commitTable = mock(CatalogTableDescriptor.class);
+        when(commitTable.zoneId()).thenReturn(expectedCommitPartition.zoneId());
+        when(catalog.table(commitTableId)).thenReturn(commitTable);
+
+        when(catalogService.latestCatalogVersion()).thenReturn(2);
+        when(catalogService.catalog(2)).thenThrow(new CatalogNotFoundException("Catalog was compacted"));
+        when(catalogService.earliestCatalog()).thenReturn(catalog);
+
+        assertResolvesPersistedWriteIntent(commitTableId, expectedCommitPartition);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
+    void preservesAZoneIdInAPersistedWriteIntent() {
+        var expectedCommitPartition = new ZonePartitionId(23, 7);
+        when(catalog.zone(expectedCommitPartition.zoneId())).thenReturn(mock(CatalogZoneDescriptor.class));
+        when(catalog.table(expectedCommitPartition.zoneId())).thenReturn(null);
+
+        assertResolvesPersistedWriteIntent(expectedCommitPartition.zoneId(), expectedCommitPartition);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void preservesATableIdWhenColocationIsDisabled() {
+        var expectedCommitPartition = new TablePartitionId(41, 7);
+
+        assertResolvesPersistedWriteIntent(expectedCommitPartition.tableId(), expectedCommitPartition);
+    }
+
+    private void assertResolvesPersistedWriteIntent(int storedObjectId, ReplicationGroupId expectedCommitPartition) {
+        UUID txId = newTxId();
+        BinaryRow key = nextBinaryKey();
+        BinaryRow row = binaryRow(key(key), new TestValue(1, "v1"));
+        RowId rowId = new RowId(PART_ID);
+
+        pkStorage().put(row, rowId);
+        testMvPartitionStorage.addWrite(rowId, row, txId, storedObjectId, 7);
+
+        assertNull(txManager.stateMeta(txId));
+
+        TxMeta commitMeta = new TxMeta(COMMITTED, List.of(), clock.now());
+        when(replicaService.invoke(eq(localNode.name()), any(TxStateCommitPartitionRequest.class))).thenAnswer(invocation -> {
+            TxStateCommitPartitionRequest request = invocation.getArgument(1);
+
+            assertEquals(txId, request.txId());
+            assertEquals(expectedCommitPartition, request.groupId().asReplicationGroupId());
+
+            return completedFuture(commitMeta);
+        });
+
+        CompletableFuture<ReplicaResult> result = doReadOnlySingleGet(key);
+
+        assertThat(result, willSucceedFast());
+        assertThat((BinaryRow) result.join().result(), equalToRow(row));
+        verify(placementDriver).awaitPrimaryReplica(eq(expectedCommitPartition), any(), anyLong(), any());
     }
 
     @Test
@@ -1547,7 +1679,11 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
         );
     }
 
-    private static TablePartitionIdMessage commitPartitionId() {
+    private static org.apache.ignite.internal.replicator.message.ReplicationGroupIdMessage commitPartitionId() {
+        if (colocationEnabled()) {
+            return REPLICA_MESSAGES_FACTORY.zonePartitionIdMessage().zoneId(1).partitionId(PART_ID).build();
+        }
+
         return REPLICA_MESSAGES_FACTORY.tablePartitionIdMessage()
                 .partitionId(PART_ID)
                 .tableId(TABLE_ID)
@@ -1946,7 +2082,7 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
 
         TxFinishReplicaRequest commitRequest = TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                 .groupId(tablePartitionIdMessage(grpId))
-                .commitPartitionId(tablePartitionIdMessage(grpId))
+                .commitPartitionId(commitPartitionId())
                 .txId(txId)
                 .groups(Map.of(tablePartitionIdMessage(grpId), partitionEnlistmentMessage(localNode.name(), Set.of(grpId.tableId()))))
                 .commit(false)
@@ -2020,7 +2156,7 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
 
         TxFinishReplicaRequest commitRequest = TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                 .groupId(tablePartitionIdMessage(grpId))
-                .commitPartitionId(tablePartitionIdMessage(grpId))
+                .commitPartitionId(commitPartitionId())
                 .txId(txId)
                 .groups(Map.of(tablePartitionIdMessage(grpId), partitionEnlistmentMessage(localNode.name(), Set.of(grpId.tableId()))))
                 .commit(true)
@@ -2819,7 +2955,7 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
         CompletableFuture<?> future = partitionReplicaListener.invoke(
                 TX_MESSAGES_FACTORY.txFinishReplicaRequest()
                         .groupId(tablePartitionIdMessage(commitPartitionId))
-                        .commitPartitionId(tablePartitionIdMessage(commitPartitionId))
+                        .commitPartitionId(commitPartitionId())
                         .groups(
                                 groups.entrySet().stream()
                                         .collect(toMap(
@@ -3082,6 +3218,81 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
                 .primaryKeys(binaryRowsToBuffers(rows))
                 .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
                 .build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void localCleanupWaitsForTableOperations(boolean commit) {
+        checkLocalCleanupBarrier(commit, false, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "true")
+    void localCleanupWaitsForZoneOperations(boolean commit) {
+        checkLocalCleanupBarrier(commit, false, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void localCleanupSharesAlreadyStartedCleanupBarrier(boolean commit) {
+        checkLocalCleanupBarrier(commit, true, false);
+    }
+
+    @Test
+    @WithSystemProperty(key = COLOCATION_FEATURE_FLAG, value = "false")
+    void stoppedPartitionStillDrainsAdmittedOperations() {
+        checkLocalCleanupBarrier(false, false, true);
+    }
+
+    private void checkLocalCleanupBarrier(boolean commit, boolean ordinaryCleanup, boolean stopPartition) {
+        UUID txId = newTxId();
+        CompletableFuture<UpdateCommandResult> replicated = new CompletableFuture<>();
+        raftClientFutureClosure = cmd -> replicated;
+        BinaryRow row = binaryRow(42);
+        assertThat(upsertAsync(txId, row), willSucceedFast());
+        raftClientFutureClosure = defaultMockRaftFutureClosure;
+
+        ArgumentCaptor<LocalTxCleanup> participant = ArgumentCaptor.forClass(LocalTxCleanup.class);
+        verify(txManager).registerLocalTxResources(eq(txId), participant.capture());
+        HybridTimestamp timestamp = commit ? clock.now() : null;
+        TxStateMeta meta = new TxStateMeta(commit ? COMMITTED : ABORTED, localNode.id(), commitPartitionId, timestamp, null, null);
+        txManager.updateTxMeta(txId, old -> meta);
+        doAnswer(invocation -> {
+            ((Runnable) invocation.getArgument(0)).run();
+            return nullCompletedFuture();
+        }).when(txManager).executeWriteIntentSwitchAsync(any(Runnable.class));
+
+        CompletableFuture<?> normal = null;
+        if (ordinaryCleanup) {
+            normal = partitionReplicaListener.invoke(TX_MESSAGES_FACTORY.writeIntentSwitchReplicaRequest()
+                    .groupId(tablePartitionIdMessage(grpId)).tableIds(Set.of(TABLE_ID))
+                    .txId(txId).commit(commit).commitTimestamp(timestamp).build(), localNode.id());
+            assertFalse(normal.isDone());
+        }
+        CompletableFuture<Void> repair = participant.getValue().cleanup(txId, meta);
+        assertFalse(repair.isDone());
+        assertThat(upsertAsync(txId, row), willThrowFast(TransactionException.class));
+        verify(txManager, never()).unregisterLocalTxResources(eq(txId), any());
+        if (stopPartition) {
+            partitionReplicaListener.onShutdown();
+        }
+        replicated.complete(new UpdateCommandResult(true, true, 0));
+        assertThat(repair, willSucceedFast());
+        if (normal != null) {
+            assertThat(normal, willSucceedFast());
+        }
+        verify(txManager).unregisterLocalTxResources(txId, participant.getValue());
+        if (!stopPartition) {
+            if (commit) {
+                verify(testMvPartitionStorage, atLeastOnce()).commitWrite(any(), eq(timestamp), eq(txId));
+            } else {
+                verify(testMvPartitionStorage, atLeastOnce()).abortWrite(any(), eq(txId));
+            }
+            assertThat(upsertAsync(txId, row), willThrowFast(TransactionException.class));
+        }
     }
 
     private void cleanup(UUID txId) {
@@ -3577,6 +3788,266 @@ public class PartitionReplicaListenerTest extends IgniteAbstractTest {
         when(request.enlistmentConsistencyToken()).thenReturn(leaseStartTime);
 
         assertThat(partitionReplicaListener.invoke(request, localNode.id()), willThrow(PrimaryReplicaMissException.class));
+    }
+
+    @ParameterizedTest
+    @MethodSource("prepareVersionsParameters")
+    void processTxStatePrimaryReplicaRequestTest(
+            boolean addVersionBeforeNewestCommitTs,
+            boolean addVersionAfterNewestCommitTsBeforeReadTs,
+            boolean addVersionEqualToReadTs,
+            boolean addVersionAfterReadTs,
+            boolean addWriteIntent,
+            boolean writeIntentHasThisTxId,
+            boolean outdatedReadTs,
+            boolean newestCommitTsIsPresent,
+            IgniteBiTuple<Class<Exception>, TransactionMeta> expected
+    ) {
+        UUID thisTxId = newTxId();
+        UUID otherTxId = newTxId();
+
+        RowId rowId = new RowId(PART_ID, 1, 1);
+        BinaryRow row = binaryRow(1);
+
+        prepareVersions(
+                rowId,
+                row,
+                thisTxId,
+                otherTxId,
+                addVersionBeforeNewestCommitTs,
+                addVersionAfterNewestCommitTsBeforeReadTs,
+                addVersionEqualToReadTs,
+                addVersionAfterReadTs,
+                addWriteIntent,
+                writeIntentHasThisTxId,
+                newestCommitTsIsPresent
+        );
+
+        HybridTimestamp readTs;
+
+        if (writeIntentHasThisTxId) {
+            readTs = HybridTimestamp.MIN_VALUE;
+        } else {
+            readTs = outdatedReadTs
+                    ? new HybridTimestamp(clockService.maxClockSkewMillis() - 1, 0)
+                    : new HybridTimestamp(100, 0);
+        }
+
+        HybridTimestamp newestCommitTs = newestCommitTsIsPresent ? new HybridTimestamp(50, 0) : null;
+
+        TxStatePrimaryReplicaRequest request = TX_MESSAGES_FACTORY.txStatePrimaryReplicaRequest()
+                .groupId(tablePartitionIdMessage(grpId))
+                .enlistmentConsistencyToken(ANY_ENLISTMENT_CONSISTENCY_TOKEN)
+                .tableId(TABLE_ID)
+                .rowId(TX_MESSAGES_FACTORY.rowIdMessage().partitionId(rowId.partitionId()).uuid(rowId.uuid()).build())
+                .txId(thisTxId)
+                .newestCommitTimestamp(newestCommitTs)
+                .readTimestamp(readTs)
+                .build();
+
+        CompletableFuture<ReplicaResult> fut = processWithPrimacy(request);
+
+        if (expected.get1() != null) {
+            try {
+                assertThrowsWithCause(fut::join, expected.get1());
+            } catch (AssertionError e) {
+                log.info("Actual state: " + fut.join().result());
+                throw e;
+            }
+        } else {
+            assertThat(fut, willCompleteSuccessfully());
+            TransactionMeta expectedMeta = expected.get2();
+            ReplicaResult res = fut.join();
+
+            TransactionMeta meta = (TransactionMeta) res.result();
+            assertEquals(expectedMeta.txState(), meta.txState());
+
+            if (expectedMeta.txState() == COMMITTED) {
+                assertEquals(expectedMeta.commitTimestamp(), meta.commitTimestamp());
+            }
+        }
+    }
+
+    private void prepareVersions(
+            RowId rowId,
+            BinaryRow row,
+            UUID thisTxId,
+            UUID otherTxId,
+            boolean addVersionBeforeNewestCommitTs,
+            boolean addVersionAfterNewestCommitTsBeforeReadTs,
+            boolean addVersionEqualToReadTs,
+            boolean addVersionAfterReadTs,
+            boolean addWriteIntent,
+            boolean writeIntentHasThisTxId,
+            boolean newestCommitTsIsPresent
+    ) {
+        if (newestCommitTsIsPresent) {
+            if (addVersionBeforeNewestCommitTs) {
+                addWriteAndCommit(rowId, row, otherTxId, new HybridTimestamp(20, 0));
+            }
+
+            addWriteAndCommit(rowId, row, otherTxId, new HybridTimestamp(50, 0));
+        }
+
+        if (addVersionAfterNewestCommitTsBeforeReadTs) {
+            addWriteAndCommit(rowId, row, otherTxId, new HybridTimestamp(70, 0));
+        }
+
+        if (addVersionEqualToReadTs) {
+            addWriteAndCommit(rowId, row, otherTxId, new HybridTimestamp(100, 0));
+        }
+
+        if (addVersionAfterReadTs) {
+            addWriteAndCommit(rowId, row, otherTxId, new HybridTimestamp(150, 0));
+        }
+
+        if (addWriteIntent) {
+            UUID txId = writeIntentHasThisTxId ? thisTxId : otherTxId;
+            testMvPartitionStorage.addWrite(rowId, row, txId, 1, 1);
+        }
+    }
+
+    private void addWriteAndCommit(RowId rowId, BinaryRow row, UUID txId, HybridTimestamp commitTs) {
+        testMvPartitionStorage.addWrite(rowId, row, txId, TABLE_ID, PART_ID);
+        testMvPartitionStorage.commitWrite(rowId, commitTs, txId);
+    }
+
+    private static Arguments argumentSet(String name, Object... values) {
+        return Arguments.of(values);
+    }
+
+    private static Stream<Arguments> prepareVersionsParameters() {
+        boolean[] noCommittedVersions = { false, false, false, false };
+        boolean[] committedVersions = { true, true, true, true };
+        boolean[] commitTsBeforeReadTs = { false, true, false, false };
+        boolean[] commitTsBeforeReadTsWithEarlyHistory = { true, true, false, false };
+        boolean[] commitTsEqualToReadTs = { false, false, true, false };
+        boolean[] commitTsAfterReadTs = { false, false, false, true };
+        boolean[] commitTsBeforeAndAfterReadTs = { false, true, false, true };
+
+        boolean[] noWriteIntent = { false, false };
+        boolean[] writeIntentThisTx = { true, true };
+        boolean[] writeIntentAnotherTx = { true, false };
+
+        boolean roOk = false;
+        boolean roOutdated = true;
+
+        boolean newestAbsent = false;
+        boolean newestPresent = true;
+
+        var outdatedError = new IgniteBiTuple<>(OutdatedReadOnlyTransactionInternalException.class, null);
+        var pending = expectedTxStateArg(PENDING, null);
+        var aborted = expectedTxStateArg(ABORTED, null);
+        var committedBeforeReadTs = expectedTxStateArg(COMMITTED, new HybridTimestamp(70, 0));
+        var committedEqualToReadTs = expectedTxStateArg(COMMITTED, new HybridTimestamp(100, 0));
+        var unknown = expectedTxStateArg(UNKNOWN, null);
+
+        return Stream.of(
+                argumentSet(
+                        "outdated ro txn, no committed versions",
+                        flatArray(noCommittedVersions, noWriteIntent, roOutdated, newestAbsent, outdatedError)
+                ),
+                argumentSet(
+                        "outdated ro txn, no committed versions, write intent of another tx",
+                        flatArray(noCommittedVersions, writeIntentAnotherTx, roOutdated, newestAbsent, outdatedError)
+                ),
+                argumentSet(
+                        "outdated ro txn, committed versions",
+                        flatArray(committedVersions, noWriteIntent, roOutdated, newestAbsent, outdatedError)
+                ),
+                argumentSet(
+                        "empty result",
+                        flatArray(noCommittedVersions, noWriteIntent, roOk, newestAbsent, aborted)
+                ),
+                argumentSet(
+                        "write intent of this tx, no committed versions",
+                        flatArray(noCommittedVersions, writeIntentThisTx, roOk, newestAbsent, pending)
+                ),
+                argumentSet(
+                        "write intent of another tx, no committed versions",
+                        flatArray(noCommittedVersions, writeIntentAnotherTx, roOk, newestAbsent, aborted)
+                ),
+                argumentSet(
+                        "committed write intent, commit ts before read ts",
+                        flatArray(commitTsBeforeReadTs, noWriteIntent, roOk, newestAbsent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "committed write intent, commit ts before read ts, early history",
+                        flatArray(commitTsBeforeReadTsWithEarlyHistory, noWriteIntent, roOk, newestAbsent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "committed write intent, commit ts equal to read ts",
+                        flatArray(commitTsEqualToReadTs, noWriteIntent, roOk, newestAbsent, committedEqualToReadTs)
+                ),
+                argumentSet(
+                        "committed write intent, commit ts after read ts",
+                        flatArray(commitTsAfterReadTs, noWriteIntent, roOk, newestAbsent, unknown)
+                ),
+                argumentSet(
+                        "committed write intent, commit ts before and after read ts",
+                        flatArray(commitTsBeforeAndAfterReadTs, noWriteIntent, roOk, newestAbsent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, committed write intent, commit ts before read ts",
+                        flatArray(commitTsBeforeReadTs, noWriteIntent, roOk, newestPresent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, early history, committed write intent, commit ts before read ts",
+                        flatArray(commitTsBeforeReadTsWithEarlyHistory, noWriteIntent, roOk, newestPresent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, committed write intent, commit ts equal to read ts",
+                        flatArray(commitTsEqualToReadTs, noWriteIntent, roOk, newestPresent, committedEqualToReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, committed write intent, commit ts after read ts",
+                        flatArray(commitTsAfterReadTs, noWriteIntent, roOk, newestPresent, unknown)
+                ),
+                argumentSet(
+                        "newest commitTs present, committed write intent, commit ts before and after read ts",
+                        flatArray(commitTsBeforeAndAfterReadTs, noWriteIntent, roOk, newestPresent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of this tx",
+                        flatArray(noCommittedVersions, writeIntentThisTx, roOk, newestPresent, pending)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of another tx",
+                        flatArray(noCommittedVersions, writeIntentAnotherTx, roOk, newestPresent, aborted)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of another tx, commit ts before read ts",
+                        flatArray(commitTsBeforeReadTs, writeIntentAnotherTx, roOk, newestPresent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, early history, write intent of another tx, commit ts before read ts",
+                        flatArray(commitTsBeforeReadTsWithEarlyHistory, writeIntentAnotherTx, roOk, newestPresent, committedBeforeReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of another tx, commit ts equal to read ts",
+                        flatArray(commitTsEqualToReadTs, writeIntentAnotherTx, roOk, newestPresent, committedEqualToReadTs)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of another tx, commit ts after read ts",
+                        flatArray(commitTsAfterReadTs, writeIntentAnotherTx, roOk, newestPresent, unknown)
+                ),
+                argumentSet(
+                        "newest commitTs present, write intent of another tx, commit ts after before and after read ts",
+                        flatArray(commitTsBeforeAndAfterReadTs, writeIntentAnotherTx, roOk, newestPresent,
+                                committedBeforeReadTs)
+                )
+        );
+    }
+
+    private static IgniteBiTuple<Class<Exception>, TransactionMeta> expectedTxStateArg(
+            TxState txState,
+            @Nullable HybridTimestamp commitTs
+    ) {
+        return new IgniteBiTuple<>(null, TxStateMeta.builder(txState).commitTimestamp(commitTs).build());
+    }
+
+    private CompletableFuture<ReplicaResult> processWithPrimacy(ReplicaRequest request) {
+        return partitionReplicaListener.invoke(request, localNode.id());
     }
 
     private static class RequestContext {

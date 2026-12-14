@@ -70,6 +70,7 @@ import org.apache.ignite.internal.network.ClusterNodeImpl;
 import org.apache.ignite.internal.network.ClusterNodeResolver;
 import org.apache.ignite.internal.network.ClusterService;
 import org.apache.ignite.internal.network.InternalClusterNode;
+import org.apache.ignite.internal.network.MessagingService;
 import org.apache.ignite.internal.network.NetworkMessage;
 import org.apache.ignite.internal.network.SingleClusterNodeResolver;
 import org.apache.ignite.internal.network.TopologyService;
@@ -127,7 +128,6 @@ import org.apache.ignite.internal.table.distributed.index.IndexUpdateHandler;
 import org.apache.ignite.internal.table.distributed.raft.MinimumRequiredTimeCollectorService;
 import org.apache.ignite.internal.table.distributed.raft.PartitionListener;
 import org.apache.ignite.internal.table.distributed.replicator.PartitionReplicaListener;
-import org.apache.ignite.internal.table.distributed.replicator.TransactionStateResolver;
 import org.apache.ignite.internal.table.distributed.storage.InternalTableImpl;
 import org.apache.ignite.internal.table.metrics.TableMetricSource;
 import org.apache.ignite.internal.thread.IgniteThreadFactory;
@@ -135,10 +135,14 @@ import org.apache.ignite.internal.tx.InternalTransaction;
 import org.apache.ignite.internal.tx.TxManager;
 import org.apache.ignite.internal.tx.configuration.TransactionConfiguration;
 import org.apache.ignite.internal.tx.impl.HeapLockManager;
+import org.apache.ignite.internal.tx.impl.PlacementDriverHelper;
 import org.apache.ignite.internal.tx.impl.RemotelyTriggeredResourceRegistry;
 import org.apache.ignite.internal.tx.impl.TransactionIdGenerator;
 import org.apache.ignite.internal.tx.impl.TransactionInflights;
+import org.apache.ignite.internal.tx.impl.TransactionStateResolver;
 import org.apache.ignite.internal.tx.impl.TxManagerImpl;
+import org.apache.ignite.internal.tx.impl.TxMessageSender;
+import org.apache.ignite.internal.tx.impl.TxRecoveryEngine;
 import org.apache.ignite.internal.tx.storage.state.test.TestTxStateStorage;
 import org.apache.ignite.internal.tx.test.TestLocalRwTxCounter;
 import org.apache.ignite.internal.util.Lazy;
@@ -472,6 +476,15 @@ public class DummyInternalTableImpl extends InternalTableImpl {
         ZonePartitionId zonePartitionId = new ZonePartitionId(ZONE_ID, PART_ID);
         TablePartitionId tablePartitionId = new TablePartitionId(tableId, PART_ID);
 
+        if (transactionStateResolver == null) {
+            var nodes = new SingleClusterNodeResolver(LOCAL_NODE);
+            var sender = new TxMessageSender(mock(MessagingService.class), replicaSvc, CLOCK_SERVICE);
+            transactionStateResolver = new TransactionStateResolver(
+                    this.txManager, CLOCK_SERVICE, nodes, mock(MessagingService.class),
+                    new PlacementDriverHelper(placementDriver, CLOCK_SERVICE), sender,
+                    new TxRecoveryEngine(this.txManager, nodes), new Lazy<>(() -> LOCAL_NODE), Runnable::run);
+        }
+
         var tableReplicaListener = new PartitionReplicaListener(
                 mvPartStorage,
                 svc,
@@ -503,6 +516,8 @@ public class DummyInternalTableImpl extends InternalTableImpl {
                 new TableMetricSource(QualifiedName.fromSimple("dummy_table"))
         );
 
+        TxMessageSender txMessageSender = new TxMessageSender(mock(MessagingService.class), replicaSvc, CLOCK_SERVICE);
+        var txRecoveryEngine = new TxRecoveryEngine(txManager, mock(ClusterNodeResolver.class));
         if (enabledColocation) {
             ZonePartitionReplicaListener zoneReplicaListener = new ZonePartitionReplicaListener(
                     txStateStorage().getOrCreatePartitionStorage(PART_ID),
@@ -512,15 +527,19 @@ public class DummyInternalTableImpl extends InternalTableImpl {
                     new AlwaysSyncedSchemaSyncService(),
                     catalogService,
                     placementDriver,
+                    new PlacementDriverHelper(placementDriver, CLOCK_SERVICE),
                     mock(ClusterNodeResolver.class),
                     svc,
                     mock(FailureProcessor.class),
                     new SystemPropertiesNodeProperties(),
                     LOCAL_NODE,
-                    zonePartitionId
+                    zonePartitionId,
+                    transactionStateResolver,
+                    txMessageSender,
+                    txRecoveryEngine
             );
 
-            zoneReplicaListener.addTableReplicaProcessor(tableId, raftClient -> tableReplicaListener);
+            zoneReplicaListener.addTableReplicaProcessor(tableId, (raftClient, txStateResolver) -> tableReplicaListener);
 
             replicaListener = zoneReplicaListener;
         } else {

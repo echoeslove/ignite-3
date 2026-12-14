@@ -181,4 +181,18 @@ public interface InternalTransaction extends Transaction {
     default void processDelayedAck(Object val, @Nullable Throwable err) {
         // No-op.
     }
+
+    default RuntimeException enlistFailedException() {
+        return new IllegalStateException("Unexpected call");
+    }
+
+    /** Records a local abort cause without changing the 3.1 wire protocol. */
+    default void recordFailure(Throwable error) {
+        // Only coordinated read-write transactions retain a cause.
+    }
+
+    /** Original local failure, if one is known. */
+    default @Nullable Throwable failureReason() {
+        return null;
+    }
 }

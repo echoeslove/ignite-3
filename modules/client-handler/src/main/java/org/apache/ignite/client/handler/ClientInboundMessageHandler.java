@@ -494,7 +494,9 @@ public class ClientInboundMessageHandler
             ProtocolVersion clientVer,
             int clientCode) {
         // Disable direct mapping if not all required features are supported alltogether.
-        boolean supportsDirectMapping = features.get(TX_DIRECT_MAPPING.featureId()) && clientFeatures.get(TX_DIRECT_MAPPING.featureId())
+        // 3.1 peers cannot discard unreported direct enlistments after an asynchronous wound.
+        boolean supportsDirectMapping = !txManager.requiresCoordinatorEnlistment()
+                && features.get(TX_DIRECT_MAPPING.featureId()) && clientFeatures.get(TX_DIRECT_MAPPING.featureId())
                 && features.get(TX_DELAYED_ACKS.featureId()) && clientFeatures.get(TX_DELAYED_ACKS.featureId())
                 && features.get(TX_PIGGYBACK.featureId()) && clientFeatures.get(TX_PIGGYBACK.featureId())
                 && features.get(TX_ALLOW_NOOP_ENLIST.featureId()) && clientFeatures.get(TX_ALLOW_NOOP_ENLIST.featureId());
@@ -715,17 +717,25 @@ public class ClientInboundMessageHandler
             packer.packString("To see the full stack trace set clientConnector.sendServerExceptionStackTraceToClient:true");
         }
 
-        // Extensions.
+        // Optional extension, safely ignored by older 3.1 clients.
+        boolean retriable = ExceptionUtils.hasCause(err, org.apache.ignite.tx.RetriableTransactionException.class);
+        int extensionCount = (schemaVersionMismatchException != null || sqlBatchException != null ? 1 : 0)
+                + (retriable ? 1 : 0);
+        if (extensionCount > 0) {
+            packer.packInt(extensionCount);
+            if (retriable) {
+                packer.packString(ErrorExtensions.FLAGS);
+                packer.packInt(1); // Official ErrorFlags.RETRIABLE mask.
+            }
+        } else {
+            packer.packNil();
+        }
         if (schemaVersionMismatchException != null) {
-            packer.packInt(1); // 1 extension.
             packer.packString(ErrorExtensions.EXPECTED_SCHEMA_VERSION);
             packer.packInt(schemaVersionMismatchException.expectedVersion());
         } else if (sqlBatchException != null) {
-            packer.packInt(1); // 1 extension.
             packer.packString(ErrorExtensions.SQL_UPDATE_COUNTERS);
             packer.packLongArray(sqlBatchException.updateCounters());
-        } else {
-            packer.packNil(); // No extensions.
         }
     }
 
@@ -959,7 +969,7 @@ public class ClientInboundMessageHandler
                 return ClientSqlExecuteRequest.process(
                         partitionOperationsExecutor, in, requestId, cancelHandles, queryProcessor, resources, metrics, tsTracker,
                         clientContext.hasFeature(SQL_PARTITION_AWARENESS), clientContext.hasFeature(SQL_DIRECT_TX_MAPPING), txManager,
-                        clockService, notificationSender(requestId), resolveCurrentUsername()
+                        igniteTables, clockService, notificationSender(requestId), resolveCurrentUsername()
                 );
 
             case ClientOp.OPERATION_CANCEL:

@@ -163,12 +163,12 @@ public class ClientTransactionCommitRequest {
     public static boolean merge(InternalTable table, int partId, String consistentId, long token, InternalTransaction tx, boolean commit) {
         ReplicationGroupId replicationGroupId = table.targetReplicationGroupId(partId);
         PendingTxPartitionEnlistment existing = tx.enlistedPartition(replicationGroupId);
-        if (existing == null) {
-            tx.enlist(replicationGroupId, table.tableId(), consistentId, token);
-        } else {
-            // Enlistment tokens should be equal on commit.
-            return !commit || existing.consistencyToken() == token;
+        if (existing != null && commit && existing.consistencyToken() != token) {
+            return false;
         }
+
+        // Several tables can share one replication group. Record each table for write-intent cleanup.
+        tx.enlist(replicationGroupId, table.tableId(), consistentId, token);
 
         return true;
     }

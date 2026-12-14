@@ -48,6 +48,7 @@ import org.apache.ignite.internal.table.distributed.index.IndexUpdateHandler;
 import org.apache.ignite.internal.table.distributed.replicator.PendingRows;
 import org.apache.ignite.internal.util.Cursor;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /** Handler for storage updates that can be performed on processing of primary replica requests and partition replication requests. */
 public class StorageUpdateHandler {
@@ -68,6 +69,9 @@ public class StorageUpdateHandler {
 
     /** Partition modification counter. */
     private final PartitionModificationCounter modificationCounter;
+
+    @TestOnly
+    private boolean writeIntentSwitchBlocked;
 
     /**
      * The constructor.
@@ -349,6 +353,17 @@ public class StorageUpdateHandler {
             @Nullable Runnable onApplication,
             @Nullable List<Integer> indexIds
     ) {
+        if (writeIntentSwitchBlocked) {
+            if (onApplication != null) {
+                storage.runConsistently(locker -> {
+                    onApplication.run();
+                    return true;
+                });
+            }
+
+            return;
+        }
+
         Set<RowId> pendingRowIds = pendingRows.removePendingRowIds(txId);
 
         // `pendingRowIds` might be empty when we have already cleaned up the storage for this transaction,
@@ -544,5 +559,26 @@ public class StorageUpdateHandler {
             // Action: abort this write intent.
             performAbortWrite(writeIntentTxId, Set.of(rowId), indexIds);
         }
+    }
+
+    /**
+     * Erases volatile state for a transaction to simulate node restart in tests.
+     * This creates a state where write intents are persisted in storage but no information
+     * about them exists in memory.
+     */
+    @TestOnly
+    public void eraseVolatileState(UUID txId) {
+        this.pendingRows.removePendingRowIds(txId);
+    }
+
+    /**
+     * Blocks or unblocks the switching of write intents to regular values in tests.
+     * When blocked, the method {@link #switchWriteIntents} will do nothing. For test purposes only.
+     *
+     * @param blocked if {@code true} then switching of write intents will be blocked, if {@code false} then it will be unblocked.
+     */
+    @TestOnly
+    public void writeIntentSwitchBlocked(boolean blocked) {
+        this.writeIntentSwitchBlocked = blocked;
     }
 }

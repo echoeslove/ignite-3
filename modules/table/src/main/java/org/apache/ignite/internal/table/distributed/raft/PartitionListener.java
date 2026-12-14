@@ -29,7 +29,6 @@ import static org.apache.ignite.internal.partition.replicator.raft.CommandResult
 import static org.apache.ignite.internal.partition.replicator.raft.CommandResult.EMPTY_NOT_APPLIED_RESULT;
 import static org.apache.ignite.internal.table.distributed.TableUtils.indexIdsAtRwTxBeginTs;
 import static org.apache.ignite.internal.table.distributed.TableUtils.indexIdsAtRwTxBeginTsOrNull;
-import static org.apache.ignite.internal.tx.TxState.COMMITTED;
 import static org.apache.ignite.internal.tx.TxState.PENDING;
 import static org.apache.ignite.internal.tx.message.TxMessageGroup.VACUUM_TX_STATE_COMMAND;
 
@@ -822,14 +821,12 @@ public class PartitionListener implements RaftGroupListener, RaftTableProcessor 
     }
 
     private void replicaTouch(UUID txId, UUID txCoordinatorId, HybridTimestamp commitTimestamp, boolean full) {
-        txManager.updateTxMeta(txId, old -> new TxStateMeta(
-                full ? COMMITTED : PENDING,
-                txCoordinatorId,
-                old == null ? null : old.commitPartitionId(),
-                full ? commitTimestamp : null,
-                old == null ? null : old.tx(),
-                old == null ? null : old.isFinishedDueToTimeout()
-        ));
+        // Full transactions do not need volatile transaction state (#7408).
+        if (!full) {
+            txManager.updateTxMeta(txId, old -> TxStateMeta.builder(old, PENDING)
+                    .txCoordinatorId(txCoordinatorId)
+                    .build());
+        }
     }
 
     /**

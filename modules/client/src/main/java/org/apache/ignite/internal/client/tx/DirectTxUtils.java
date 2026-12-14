@@ -18,6 +18,8 @@
 package org.apache.ignite.internal.client.tx;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.CompletableFuture.failedFuture;
+import static org.apache.ignite.internal.client.proto.ProtocolBitmaskFeature.TX_COLOCATED_TABLE_ENLISTMENT;
 import static org.apache.ignite.internal.client.proto.tx.ClientTxUtils.TX_ID_DIRECT;
 import static org.apache.ignite.internal.client.proto.tx.ClientTxUtils.TX_ID_FIRST_DIRECT;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
@@ -236,30 +238,34 @@ public class DirectTxUtils {
             @Nullable ClientTransaction tx,
             @Nullable PartitionMapping mapping
     ) {
-        CompletableFuture<ClientChannel> chFuture = ctx.firstReqFut != null
-                ? completedFuture(ctx.channel)
-                : ch.getChannelAsync(resolvePreferredNode(tx, mapping));
-
-        return chFuture.thenCompose(opCh -> {
-            if (tx != null && tx.hasCommitPartition()
-                    // If a request is colocated with a coordinator, it's executed in proxy mode.
-                    && !tx.nodeName().equals(opCh.protocolContext().clusterNode().name())) {
-                ctx.pm = mapping;
-                return enlistDirect(tx, ch, opCh, ctx, trackOperation).thenApply(ignored -> opCh);
-            } else {
-                return completedFuture(opCh);
-            }
-        });
-    }
-
-    private static @Nullable String resolvePreferredNode(@Nullable ClientTransaction tx, @Nullable PartitionMapping pm) {
-        String opNode = pm == null ? null : pm.nodeConsistentId();
-
-        if (tx != null) {
-            return !tx.isReadOnly() && tx.hasCommitPartition() && opNode != null ? opNode : tx.nodeName();
-        } else {
-            return opNode;
+        if (ctx.firstReqFut != null) {
+            return completedFuture(ctx.channel);
         }
+
+        if (tx == null) {
+            return ch.getChannelAsync(mapping == null ? null : mapping.nodeConsistentId());
+        }
+
+        if (tx.isReadOnly() || !tx.hasCommitPartition() || mapping == null || tx.nodeName().equals(mapping.nodeConsistentId())) {
+            return completedFuture(tx.channel());
+        }
+
+        return ch.getChannelAsync(mapping.nodeConsistentId()).thenCompose(opCh -> {
+            // The preferred primary can be unavailable, and a legacy participant can encode the commit table as the zone.
+            if (!mapping.nodeConsistentId().equals(opCh.protocolContext().clusterNode().name())
+                    || !opCh.protocolContext().isFeatureSupported(TX_COLOCATED_TABLE_ENLISTMENT)) {
+                if (ctx.enlistmentToken != null) {
+                    // The participant may already have processed this request.
+                    return failedFuture(new IgniteException(CONNECTION_ERR,
+                            "Direct transaction participant is unavailable: " + mapping.nodeConsistentId()));
+                }
+
+                return completedFuture(tx.channel());
+            }
+
+            ctx.pm = mapping;
+            return enlistDirect(tx, ch, opCh, ctx, trackOperation).thenApply(ignored -> opCh);
+        });
     }
 
     private static CompletableFuture<Void> enlistDirect(

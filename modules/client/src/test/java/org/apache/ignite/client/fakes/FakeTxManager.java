@@ -23,6 +23,7 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.ignite.internal.hlc.HybridClock;
@@ -30,9 +31,9 @@ import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.hlc.HybridTimestampTracker;
 import org.apache.ignite.internal.manager.ComponentContext;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
-import org.apache.ignite.internal.replicator.TablePartitionId;
 import org.apache.ignite.internal.tx.InternalTransaction;
 import org.apache.ignite.internal.tx.InternalTxOptions;
+import org.apache.ignite.internal.tx.LocalTxCleanup;
 import org.apache.ignite.internal.tx.LockManager;
 import org.apache.ignite.internal.tx.PartitionEnlistment;
 import org.apache.ignite.internal.tx.PendingTxPartitionEnlistment;
@@ -103,7 +104,7 @@ public class FakeTxManager implements TxManager {
             }
 
             @Override
-            public TablePartitionId commitPartition() {
+            public ReplicationGroupId commitPartition() {
                 return null;
             }
 
@@ -207,8 +208,23 @@ public class FakeTxManager implements TxManager {
     }
 
     @Override
+    public void registerLocalTxResources(UUID txId, LocalTxCleanup participant) {
+        // No local replicas in this fake.
+    }
+
+    @Override
+    public void unregisterLocalTxResources(UUID txId, LocalTxCleanup participant) {
+        // No local replicas in this fake.
+    }
+
+    @Override
     public LockManager lockManager() {
         return null;
+    }
+
+    @Override
+    public Executor writeIntentSwitchExecutor() {
+        return Runnable::run;
     }
 
     @Override
@@ -257,6 +273,17 @@ public class FakeTxManager implements TxManager {
     }
 
     @Override
+    public CompletableFuture<Void> cleanup(
+            ReplicationGroupId commitPartitionId,
+            String node,
+            UUID txId,
+            boolean commit,
+            @Nullable HybridTimestamp commitTimestamp
+    ) {
+        return nullCompletedFuture();
+    }
+
+    @Override
     public CompletableFuture<Void> vacuum(ResourceVacuumMetrics resourceVacuumMetrics) {
         return nullCompletedFuture();
     }
@@ -289,8 +316,14 @@ public class FakeTxManager implements TxManager {
     }
 
     @Override
-    public InternalTransaction beginRemote(UUID txId, TablePartitionId commitPartId, UUID coord, long token, long timeout,
-            Consumer<Throwable> cb) {
+    public InternalTransaction beginRemote(
+            UUID txId,
+            ReplicationGroupId commitPartId,
+            UUID coord,
+            long token,
+            long timeout,
+            Consumer<Throwable> cb
+    ) {
         return null;
     }
 }

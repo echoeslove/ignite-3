@@ -24,25 +24,32 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import org.apache.ignite.internal.catalog.CatalogService;
 import org.apache.ignite.internal.hlc.ClockService;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.partition.replicator.schema.ValidationSchemasSource;
+import org.apache.ignite.internal.raft.Command;
 import org.apache.ignite.internal.raft.service.RaftCommandRunner;
 import org.apache.ignite.internal.replicator.ZonePartitionId;
 import org.apache.ignite.internal.replicator.message.ReplicaMessagesFactory;
 import org.apache.ignite.internal.schema.SchemaSyncService;
 import org.apache.ignite.internal.testframework.BaseIgniteAbstractTest;
 import org.apache.ignite.internal.tx.MismatchingTransactionOutcomeInternalException;
+import org.apache.ignite.internal.tx.PartitionEnlistment;
 import org.apache.ignite.internal.tx.TransactionIds;
+import org.apache.ignite.internal.tx.TransactionResult;
 import org.apache.ignite.internal.tx.TxManager;
 import org.apache.ignite.internal.tx.TxMeta;
 import org.apache.ignite.internal.tx.TxState;
@@ -151,6 +158,26 @@ class TxFinishReplicaRequestHandlerTest extends BaseIgniteAbstractTest {
         assertThrows(MismatchingTransactionOutcomeInternalException.class, () -> handler.handle(request));
 
         verify(txManager, never()).cleanup(any(), any(Map.class), anyBoolean(), any(), any());
+    }
+
+    @Test
+    void cleanupUsesTimestampReturnedByRaftRatherThanRequestedTimestamp() throws Exception {
+        UUID txId = UUID.randomUUID();
+        HybridTimestamp requested = new HybridTimestamp(1000, 0);
+        HybridTimestamp committed = new HybridTimestamp(999, 0);
+        when(clockService.now()).thenReturn(requested);
+        when(schemaSyncService.waitForMetadataCompleteness(any())).thenReturn(completedFuture(null));
+        when(catalogService.activeCatalogVersion(anyLong())).thenReturn(1);
+        when(raftCommandRunner.run(any(Command.class))).thenReturn(
+                completedFuture(new TransactionResult(TxState.COMMITTED, committed)));
+        when(txManager.cleanup(any(), any(Map.class), anyBoolean(), any(), any())).thenReturn(completedFuture(null));
+        Method finish = TxFinishReplicaRequestHandler.class.getDeclaredMethod(
+                "finishAndCleanup", Map.class, boolean.class, HybridTimestamp.class, UUID.class);
+        finish.setAccessible(true);
+        CompletableFuture<?> future = (CompletableFuture<?>) finish.invoke(handler,
+                Map.of(replicationGroupId, new PartitionEnlistment("node", Set.of(1))), true, requested, txId);
+        future.join();
+        verify(txManager).cleanup(eq(replicationGroupId), any(Map.class), eq(true), eq(committed), eq(txId));
     }
 
     private PartitionEnlistmentMessage partitionEnlistmentMessage(String primaryConsistentId, Set<Integer> tableIds) {

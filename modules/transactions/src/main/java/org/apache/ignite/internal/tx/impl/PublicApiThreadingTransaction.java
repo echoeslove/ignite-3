@@ -168,4 +168,19 @@ public class PublicApiThreadingTransaction implements InternalTransaction, Wrapp
     public boolean isRolledBackWithTimeoutExceeded() {
         return transaction.isRolledBackWithTimeoutExceeded();
     }
+
+    @Override
+    public RuntimeException enlistFailedException() {
+        return transaction.enlistFailedException();
+    }
+
+    @Override
+    public void recordFailure(Throwable error) {
+        transaction.recordFailure(error);
+    }
+
+    @Override
+    public @Nullable Throwable failureReason() {
+        return transaction.failureReason();
+    }
 }

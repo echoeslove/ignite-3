@@ -32,15 +32,18 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import org.apache.ignite.internal.hlc.ClockService;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.logger.IgniteLogger;
 import org.apache.ignite.internal.logger.Loggers;
+import org.apache.ignite.internal.placementdriver.LeasePlacementDriver;
 import org.apache.ignite.internal.placementdriver.PlacementDriver;
 import org.apache.ignite.internal.placementdriver.ReplicaMeta;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
 import org.apache.ignite.tx.TransactionException;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A helper class to retrieve primary replicas with exception handling.
@@ -49,7 +52,7 @@ public class PlacementDriverHelper {
     /** The logger. */
     private static final IgniteLogger LOG = Loggers.forClass(PlacementDriverHelper.class);
 
-    private static final int AWAIT_PRIMARY_REPLICA_TIMEOUT = 10;
+    public static final int AWAIT_PRIMARY_REPLICA_TIMEOUT = 10;
 
     /** Placement driver. */
     private final PlacementDriver placementDriver;
@@ -84,7 +87,19 @@ public class PlacementDriverHelper {
             ReplicationGroupId partitionId,
             HybridTimestamp timestamp
     ) {
-        return placementDriver.awaitPrimaryReplica(partitionId, timestamp, AWAIT_PRIMARY_REPLICA_TIMEOUT, SECONDS)
+        return awaitPrimaryReplicaWithExceptionHandling(partitionId, timestamp, AWAIT_PRIMARY_REPLICA_TIMEOUT, SECONDS);
+    }
+
+    public CompletableFuture<ReplicaMeta> awaitPrimaryReplicaWithExceptionHandling(
+            ReplicationGroupId partitionId, long timeout, TimeUnit timeUnit
+    ) {
+        return awaitPrimaryReplicaWithExceptionHandling(partitionId, clockService.now(), timeout, timeUnit);
+    }
+
+    private CompletableFuture<ReplicaMeta> awaitPrimaryReplicaWithExceptionHandling(
+            ReplicationGroupId partitionId, HybridTimestamp timestamp, long timeout, TimeUnit timeUnit
+    ) {
+        return placementDriver.awaitPrimaryReplica(partitionId, timestamp, timeout, timeUnit)
                 .handle((primaryReplica, e) -> {
                     if (e != null) {
                         LOG.debug("Failed to retrieve primary replica for partition {}", partitionId, e);
@@ -96,6 +111,17 @@ public class PlacementDriverHelper {
 
                     return primaryReplica;
                 });
+    }
+
+    /**
+     * See {@link LeasePlacementDriver#getCurrentPrimaryReplica(ReplicationGroupId, HybridTimestamp)}. Gets primary replica for now.
+     *
+     * @param partitionId Partition id.
+     * @return Primary replica for the provided partition, or null if there is no primary at the moment.
+     */
+    @Nullable
+    public ReplicaMeta getCurrentPrimaryReplica(ReplicationGroupId partitionId) {
+        return placementDriver.getCurrentPrimaryReplica(partitionId, clockService.current());
     }
 
     /**

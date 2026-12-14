@@ -17,9 +17,13 @@
 
 package org.apache.ignite.internal.tx;
 
+import static java.util.Objects.requireNonNull;
 import static org.apache.ignite.internal.replicator.message.ReplicaMessageUtils.toReplicationGroupIdMessage;
 import static org.apache.ignite.internal.tx.TxState.ABANDONED;
+import static org.apache.ignite.internal.tx.TxState.FINISHING;
+import static org.apache.ignite.internal.tx.TxState.UNKNOWN;
 import static org.apache.ignite.internal.tx.TxState.checkTransitionCorrectness;
+import static org.apache.ignite.internal.tx.TxStateMetaUnknown.txStateMetaUnknown;
 import static org.apache.ignite.internal.util.FastTimestamps.coarseCurrentTimeMillis;
 
 import java.util.UUID;
@@ -52,6 +56,8 @@ public class TxStateMeta implements TransactionMeta {
     private final @Nullable Long cleanupCompletionTimestamp;
 
     private final @Nullable Boolean isFinishedDueToTimeout;
+
+    private final @Nullable Throwable lastException;
 
     /**
      * The ignite transaction object is associated with this state.
@@ -136,6 +142,22 @@ public class TxStateMeta implements TransactionMeta {
             @Nullable Long cleanupCompletionTimestamp,
             @Nullable Boolean isFinishedDueToTimeout
     ) {
+        this(txState, txCoordinatorId, commitPartitionId, commitTimestamp, tx, initialVacuumObservationTimestamp,
+                cleanupCompletionTimestamp, isFinishedDueToTimeout, null);
+    }
+
+    protected TxStateMeta(
+            TxState txState,
+            @Nullable UUID txCoordinatorId,
+            @Nullable ReplicationGroupId commitPartitionId,
+            @Nullable HybridTimestamp commitTimestamp,
+            @Nullable InternalTransaction tx,
+            @Nullable Long initialVacuumObservationTimestamp,
+            @Nullable Long cleanupCompletionTimestamp,
+            @Nullable Boolean isFinishedDueToTimeout,
+            @Nullable Throwable lastException
+    ) {
+        this.lastException = lastException;
         this.txState = txState;
         this.txCoordinatorId = txCoordinatorId;
         this.commitPartitionId = commitPartitionId;
@@ -149,6 +171,11 @@ public class TxStateMeta implements TransactionMeta {
         } else {
             this.initialVacuumObservationTimestamp = TxState.isFinalState(txState) ? coarseCurrentTimeMillis() : null;
         }
+    }
+
+    /** First locally known abort reason, preserved across state transitions. */
+    public @Nullable Throwable lastException() {
+        return lastException;
     }
 
     /**
@@ -168,7 +195,7 @@ public class TxStateMeta implements TransactionMeta {
     public TxStateMetaAbandoned abandoned() {
         assert checkTransitionCorrectness(txState, ABANDONED) : "Transaction state is incorrect [txState=" + txState + "].";
 
-        return new TxStateMetaAbandoned(txCoordinatorId, commitPartitionId);
+        return new TxStateMetaAbandoned(txCoordinatorId, commitPartitionId, tx);
     }
 
     /**
@@ -177,7 +204,7 @@ public class TxStateMeta implements TransactionMeta {
      * @return Transaction state meta.
      */
     public TxStateMetaFinishing finishing(boolean isFinishedDueToTimeoutFlag) {
-        return new TxStateMetaFinishing(txCoordinatorId, commitPartitionId, isFinishedDueToTimeoutFlag);
+        return new TxStateMetaFinishing(txCoordinatorId, commitPartitionId, isFinishedDueToTimeoutFlag, lastException);
     }
 
     @Override
@@ -231,5 +258,205 @@ public class TxStateMeta implements TransactionMeta {
     @Override
     public String toString() {
         return S.toString(TxStateMeta.class, this);
+    }
+
+    /**
+     * Creates a builder for TxStateMeta.
+     *
+     * @param txState Transaction state.
+     * @return Builder.
+     */
+    public static TxStateMetaBuilder builder(TxState txState) {
+        return new TxStateMetaBuilder(txState);
+    }
+
+    /**
+     * Creates a builder for nullable TxStateMeta.
+     *
+     * @param old Old meta.
+     * @param txState Transaction state to use. If old meta is null, the builder will be created with this state.
+     * @return Builder.
+     */
+    public static TxStateMetaBuilder builder(@Nullable TxStateMeta old, TxState txState) {
+        return old == null ? builder(txState) : old.mutate().txState(txState);
+    }
+
+    /**
+     * Mutate this meta using builder.
+     *
+     * @return Builder.
+     */
+    public TxStateMetaBuilder mutate() {
+        return new TxStateMetaBuilder(this);
+    }
+
+    /**
+     * Finalizes transaction state meta.
+     *
+     * @param old Old meta.
+     * @param finalState Final transaction state.
+     * @param commitTimestamp Commit timestamp, if present.
+     * @return Finalized transaction state meta.
+     */
+    public static TxStateMeta finalizeState(
+            @Nullable TxStateMeta old,
+            TxState finalState,
+            @Nullable HybridTimestamp commitTimestamp,
+            @Nullable Long cleanupCompletionTimestamp
+    ) {
+        TxStateMetaBuilder builder = old == null ? builder(finalState) : old.mutate().txState(finalState);
+
+        if (commitTimestamp != null) {
+            builder.commitTimestamp(commitTimestamp);
+        }
+
+        if (cleanupCompletionTimestamp != null) {
+            builder.initialVacuumObservationTimestamp(cleanupCompletionTimestamp);
+            builder.cleanupCompletionTimestamp(cleanupCompletionTimestamp);
+        }
+
+        return builder.build();
+    }
+
+    /**
+     * Builder for TxStateMeta.
+     */
+    public static class TxStateMetaBuilder {
+        protected TxState txState;
+        protected @Nullable UUID txCoordinatorId;
+        protected @Nullable ReplicationGroupId commitPartitionId;
+        private @Nullable HybridTimestamp commitTimestamp;
+        private @Nullable Long initialVacuumObservationTimestamp;
+        private @Nullable Long cleanupCompletionTimestamp;
+        protected @Nullable Boolean isFinishedDueToTimeout;
+        protected @Nullable InternalTransaction tx;
+        protected @Nullable Throwable lastException;
+
+        TxStateMetaBuilder(TxState txState) {
+            this.txState = txState;
+        }
+
+        TxStateMetaBuilder(TxStateMeta old) {
+            this.txState = old.txState;
+            this.txCoordinatorId = old.txCoordinatorId;
+            this.commitPartitionId = old.commitPartitionId;
+            this.commitTimestamp = old.commitTimestamp;
+            this.initialVacuumObservationTimestamp = old.initialVacuumObservationTimestamp;
+            this.cleanupCompletionTimestamp = old.cleanupCompletionTimestamp;
+            this.isFinishedDueToTimeout = old.isFinishedDueToTimeout;
+            this.tx = old.tx;
+            this.lastException = old.lastException;
+        }
+
+        /** Retain the original reason rather than a subsequent already-finished error. */
+        public TxStateMetaBuilder lastException(@Nullable Throwable reason) {
+            if (lastException == null) {
+                lastException = reason;
+            }
+            return this;
+        }
+
+        public TxStateMetaBuilder txState(TxState txState) {
+            this.txState = txState;
+            return this;
+        }
+
+        /**
+         * Sets transaction coordinator id. {@code null} value is ignored, because this field can change value only from {@code null}
+         * to non-{@code null}, and can't change one value to another.
+         *
+         * @param txCoordinatorId Transaction coordinator id.
+         * @return Builder.
+         */
+        public TxStateMetaBuilder txCoordinatorId(@Nullable UUID txCoordinatorId) {
+            if (txCoordinatorId != null) {
+                this.txCoordinatorId = txCoordinatorId;
+            }
+
+            return this;
+        }
+
+        /**
+         * Sets commit partition replication group id. {@code null} value is ignored, because this field can change value only from
+         * {@code null} to non-{@code null}, and can't change one value to another.
+         *
+         * @param commitPartitionId Commit partition replication group id.
+         * @return Builder.
+         */
+        public TxStateMetaBuilder commitPartitionId(@Nullable ReplicationGroupId commitPartitionId) {
+            if (commitPartitionId != null) {
+                this.commitPartitionId = commitPartitionId;
+            }
+
+            return this;
+        }
+
+        /**
+         * Sets commit timestamp. {@code null} value is ignored, because this field can change value only from {@code null}
+         * to non-{@code null}, and can't change one value to another.
+         *
+         * @param commitTimestamp Commit timestamp.
+         * @return Builder.
+         */
+        public TxStateMetaBuilder commitTimestamp(@Nullable HybridTimestamp commitTimestamp) {
+            if (commitTimestamp != null) {
+                this.commitTimestamp = commitTimestamp;
+            }
+
+            return this;
+        }
+
+        public TxStateMetaBuilder initialVacuumObservationTimestamp(@Nullable Long initialVacuumObservationTimestamp) {
+            this.initialVacuumObservationTimestamp = initialVacuumObservationTimestamp;
+            return this;
+        }
+
+        public TxStateMetaBuilder cleanupCompletionTimestamp(@Nullable Long cleanupCompletionTimestamp) {
+            this.cleanupCompletionTimestamp = cleanupCompletionTimestamp;
+            return this;
+        }
+
+        public TxStateMetaBuilder finishedDueToTimeout(@Nullable Boolean finishedDueToTimeout) {
+            isFinishedDueToTimeout = finishedDueToTimeout;
+            return this;
+        }
+
+        /** Sets the internal transaction when a non-null value is provided. */
+        public TxStateMetaBuilder tx(@Nullable InternalTransaction tx) {
+            if (tx != null) {
+                this.tx = tx;
+            }
+
+            return this;
+        }
+
+        /**
+         * Builds TxStateMeta.
+         *
+         * @return TxStateMeta.
+         */
+        public TxStateMeta build() {
+            requireNonNull(txState, "txState must not be null");
+
+            if (txState == FINISHING) {
+                return new TxStateMetaFinishing(txCoordinatorId, commitPartitionId, isFinishedDueToTimeout, lastException);
+            } else if (txState == ABANDONED) {
+                return new TxStateMetaAbandoned(txCoordinatorId, commitPartitionId, tx);
+            } else if (txState == UNKNOWN) {
+                return txStateMetaUnknown();
+            } else {
+                return new TxStateMeta(
+                        txState,
+                        txCoordinatorId,
+                        commitPartitionId,
+                        commitTimestamp,
+                        tx,
+                        initialVacuumObservationTimestamp,
+                        cleanupCompletionTimestamp,
+                        isFinishedDueToTimeout,
+                        lastException
+                );
+            }
+        }
     }
 }

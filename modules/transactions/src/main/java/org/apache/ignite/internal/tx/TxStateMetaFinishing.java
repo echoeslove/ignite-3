@@ -17,6 +17,7 @@
 
 package org.apache.ignite.internal.tx;
 
+import static org.apache.ignite.internal.lang.IgniteStringFormatter.format;
 import static org.apache.ignite.internal.replicator.message.ReplicaMessageUtils.toReplicationGroupIdMessage;
 
 import java.util.UUID;
@@ -48,7 +49,14 @@ public class TxStateMetaFinishing extends TxStateMeta {
     public TxStateMetaFinishing(
             @Nullable UUID txCoordinatorId, @Nullable ReplicationGroupId commitPartitionId, @Nullable Boolean isFinishingDueToTimeout
     ) {
-        super(TxState.FINISHING, txCoordinatorId, commitPartitionId, null, null, isFinishingDueToTimeout);
+        this(txCoordinatorId, commitPartitionId, isFinishingDueToTimeout, null);
+    }
+
+    TxStateMetaFinishing(
+            @Nullable UUID txCoordinatorId, @Nullable ReplicationGroupId commitPartitionId,
+            @Nullable Boolean isFinishingDueToTimeout, @Nullable Throwable reason
+    ) {
+        super(TxState.FINISHING, txCoordinatorId, commitPartitionId, null, null, null, null, isFinishingDueToTimeout, reason);
     }
 
     /**
@@ -108,5 +116,49 @@ public class TxStateMetaFinishing extends TxStateMeta {
         result = 31 * result + txFinishFuture.hashCode();
 
         return result;
+    }
+
+    @Override
+    public TxStateMetaBuilder mutate() {
+        return new TxStateMetaFinishingBuilder(this);
+    }
+
+    /**
+     * Casts given meta to {@link TxStateMetaFinishing} if it's instance of it, throws {@link AssertionError} otherwise.
+     *
+     * @param txId Transaction id.
+     * @param txMeta Meta to cast.
+     * @return Given meta cast to {@link TxStateMetaFinishing}.
+     */
+    public static TxStateMetaFinishing castToFinishing(UUID txId, TransactionMeta txMeta) {
+        if (txMeta instanceof TxStateMetaFinishing) {
+            return (TxStateMetaFinishing) txMeta;
+        } else {
+            throw new AssertionError(format("Unexpected tx meta type for FINISHING state [txId={}, type={}, txMeta={}] ",
+                    txId, txMeta.getClass().getName(), txMeta));
+        }
+    }
+
+    /**
+     * Builder for {@link TxStateMetaAbandoned} instances.
+     */
+    public static class TxStateMetaFinishingBuilder extends TxStateMetaBuilder {
+        TxStateMetaFinishingBuilder(TxStateMeta old) {
+            super(old);
+        }
+
+        @Override
+        public TxStateMeta build() {
+            if (txState == TxState.FINISHING) {
+                return new TxStateMetaFinishing(
+                        txCoordinatorId,
+                        commitPartitionId,
+                        isFinishedDueToTimeout,
+                        lastException
+                );
+            } else {
+                return super.build();
+            }
+        }
     }
 }

@@ -257,12 +257,16 @@ public abstract class AbstractDeadlockPreventionTest extends AbstractLockingTest
 
         assertThat(futTx3, willSucceedFast());
         assertThat(futTx1, willSucceedFast());
-        assertFalse(futTx2.isDone());
+        assertFutureFailsOrWaitsForTimeout(() -> futTx2);
 
         commitTx(tx1);
         commitTx(tx3);
 
-        assertThat(futTx2, willSucceedFast());
+        if (deadlockPreventionPolicy().waitTimeout() == 0) {
+            assertFutureFailsOrWaitsForTimeout(() -> futTx2);
+        } else {
+            assertThat(futTx2, willSucceedFast());
+        }
     }
 
     @Test

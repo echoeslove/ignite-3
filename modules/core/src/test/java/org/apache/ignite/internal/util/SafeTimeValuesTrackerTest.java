@@ -86,6 +86,46 @@ class SafeTimeValuesTrackerTest {
     }
 
     @Test
+    void staleIdleSyncDoesNotLowerSafeTimeDuringLeaderChange() {
+        SafeTimeValuesTracker tracker = new SafeTimeValuesTracker(new HybridTimestamp(1, 0));
+        HybridTimestamp oldWatermark = new HybridTimestamp(1_121, 4);
+        HybridTimestamp newTermTime = new HybridTimestamp(1_000, 8);
+        HybridTimestamp nextWatermark = new HybridTimestamp(1_122, 0);
+        CompletableFuture<Void> waiter = tracker.waitFor(nextWatermark);
+
+        tracker.updateForSafeTimeSync(oldWatermark, 253, 5, "old-term-sync");
+        tracker.updateForSafeTimeSync(newTermTime, 255, 6, "new-term-sync");
+        tracker.updateForSafeTimeSync(newTermTime, 256, 6, "same-batch-sync");
+
+        assertEquals(oldWatermark, tracker.current());
+        assertFalse(waiter.isDone());
+
+        assertThrows(IgniteInternalException.class,
+                () -> tracker.updateForSafeTimeSync(new HybridTimestamp(1_000, 7), 257, 6, "out-of-order-sync"));
+        assertThrows(IgniteInternalException.class,
+                () -> tracker.update(newTermTime, 257, 6, "out-of-order-write"));
+
+        tracker.updateForSafeTimeSync(nextWatermark, 257, 6, "caught-up-sync");
+
+        assertEquals(nextWatermark, tracker.current());
+        assertThat(waiter, willCompleteSuccessfully());
+    }
+
+    @Test
+    void idleSyncReorderingIsRejectedWithinSameTermOrAfterWrite() {
+        SafeTimeValuesTracker tracker = new SafeTimeValuesTracker(new HybridTimestamp(1, 0));
+        HybridTimestamp oldWatermark = new HybridTimestamp(3, 0);
+        HybridTimestamp reordered = new HybridTimestamp(2, 0);
+
+        tracker.updateForSafeTimeSync(oldWatermark, 10, 3, "sync");
+        assertThrows(IgniteInternalException.class, () -> tracker.updateForSafeTimeSync(reordered, 11, 3, "same-term-sync"));
+
+        tracker.update(oldWatermark, 11, 3, "write");
+        assertThrows(IgniteInternalException.class, () -> tracker.updateForSafeTimeSync(reordered, 12, 4, "later-term-sync"));
+        assertEquals(oldWatermark, tracker.current());
+    }
+
+    @Test
     void closedTrackerRejectsUpdatesAndCompletesWaitersExceptionally() {
         SafeTimeValuesTracker tracker = new SafeTimeValuesTracker(new HybridTimestamp(1, 0));
         CompletableFuture<Void> waiter = tracker.waitFor(new HybridTimestamp(2, 0));

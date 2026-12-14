@@ -46,7 +46,7 @@ import org.jetbrains.annotations.TestOnly;
 
 /**
  * Contains counters for in-flight requests of the transactions. Read-write transactions can't finish when some requests are in-flight.
- * Read-only transactions can't be included into {@link org.apache.ignite.internal.tx.message.FinishedTransactionsBatchMessage} when
+ * Read-only transactions can't be included into {@link FinishedTransactionsBatchMessage} when
  * some requests are in-flight.
  */
 public class TransactionInflights {
@@ -161,8 +161,16 @@ public class TransactionInflights {
      * @param txId The transaction id.
      */
     public void removeInflight(UUID txId) {
+        removeInflight(txId, null);
+    }
+
+    /** Record the first failed replication acknowledgement before decrementing its counter. */
+    void removeInflight(UUID txId, @Nullable Throwable error) {
         // Can be null if tx was aborted and inflights were removed from the collection.
         TxContext tuple = txCtxMap.computeIfPresent(txId, (uuid, ctx) -> {
+            if (ctx.err == null) {
+                ctx.err = error;
+            }
             ctx.removeInflight(txId);
 
             return ctx;
@@ -251,6 +259,7 @@ public class TransactionInflights {
 
     abstract static class TxContext {
         volatile long inflights = 0; // Updated under lock.
+        volatile @Nullable Throwable err;
 
         boolean addInflight() {
             if (isTxFinishing()) {
@@ -342,9 +351,9 @@ public class TransactionInflights {
                     CompletableFuture<Void> actionFut = finishAction.apply(commit && readyException == null);
 
                     actionFut.whenComplete((ignoredFinishActionResult, finishException) ->
-                            completeFinishInProgressFuture(commit, readyException, finishException));
+                            completeFinishInProgressFuture(readyException, finishException));
                 } catch (Throwable err) {
-                    completeFinishInProgressFuture(commit, readyException, err);
+                    completeFinishInProgressFuture(readyException, err);
                 }
             });
 
@@ -352,29 +361,15 @@ public class TransactionInflights {
         }
 
         private void completeFinishInProgressFuture(
-                boolean commit,
                 @Nullable Throwable readyToFinishException,
                 @Nullable Throwable finishException
         ) {
-            if (readyToFinishException == null) {
-                if (finishException == null) {
-                    finishInProgressFuture.complete(null);
-                } else {
-                    finishInProgressFuture.completeExceptionally(finishException);
-                }
+            if (finishException != null) {
+                finishInProgressFuture.completeExceptionally(finishException);
+            } else if (readyToFinishException != null) {
+                finishInProgressFuture.completeExceptionally(unwrapCause(readyToFinishException));
             } else {
-                Throwable unwrappedReadyToFinishException = unwrapCause(readyToFinishException);
-
-                if (commit && unwrappedReadyToFinishException instanceof PrimaryReplicaExpiredException) {
-                    finishInProgressFuture.completeExceptionally(new MismatchingTransactionOutcomeInternalException(
-                            TX_PRIMARY_REPLICA_EXPIRED_ERR,
-                            "Failed to commit the transaction.",
-                            new TransactionResult(ABORTED, null),
-                            unwrappedReadyToFinishException
-                    ));
-                } else {
-                    finishInProgressFuture.completeExceptionally(unwrappedReadyToFinishException);
-                }
+                finishInProgressFuture.complete(null);
             }
         }
 
@@ -388,7 +383,7 @@ public class TransactionInflights {
 
                 for (Map.Entry<ReplicationGroupId, PendingTxPartitionEnlistment> e : enlistedGroups.entrySet()) {
                     futures[cntr++] = placementDriver.getPrimaryReplica(e.getKey(), now)
-                            .thenApply(replicaMeta -> {
+                            .thenCompose(replicaMeta -> {
                                 long enlistmentConsistencyToken = e.getValue().consistencyToken();
 
                                 if (replicaMeta == null || enlistmentConsistencyToken != replicaMeta.getStartTime().longValue()) {
@@ -408,19 +403,33 @@ public class TransactionInflights {
 
         private CompletableFuture<Void> waitNoInflights() {
             if (inflights == 0) {
-                waitRepFut.complete(null);
+                if (err == null) {
+                    waitRepFut.complete(null);
+                } else {
+                    waitRepFut.completeExceptionally(err);
+                }
             }
             return waitRepFut;
         }
 
         void cancelWaitingInflights(ReplicationGroupId groupId, long enlistmentConsistencyToken) {
-            waitRepFut.completeExceptionally(new PrimaryReplicaExpiredException(groupId, enlistmentConsistencyToken, null, null));
+            var expired = new PrimaryReplicaExpiredException(groupId, enlistmentConsistencyToken, null, null);
+            waitRepFut.completeExceptionally(new MismatchingTransactionOutcomeInternalException(
+                    TX_PRIMARY_REPLICA_EXPIRED_ERR,
+                    "Failed to commit the transaction.",
+                    new TransactionResult(ABORTED, null),
+                    expired
+            ));
         }
 
         @Override
         public void onInflightsRemoved() {
             if (inflights == 0 && finishInProgressFuture != null) {
-                waitRepFut.complete(null);
+                if (err == null) {
+                    waitRepFut.complete(null);
+                } else {
+                    waitRepFut.completeExceptionally(err);
+                }
             }
         }
 

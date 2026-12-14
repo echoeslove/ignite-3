@@ -24,6 +24,7 @@ import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.apache.ignite.internal.hlc.HybridTimestamp.hybridTimestamp;
 import static org.apache.ignite.internal.replicator.ReplicatorConstants.DEFAULT_IDLE_SAFE_TIME_PROPAGATION_PERIOD_MILLISECONDS;
 import static org.apache.ignite.internal.testframework.IgniteTestUtils.assertThrowsWithCause;
+import static org.apache.ignite.internal.testframework.matchers.CompletableFutureExceptionMatcher.willThrow;
 import static org.apache.ignite.internal.testframework.matchers.CompletableFutureMatcher.willCompleteSuccessfully;
 import static org.apache.ignite.internal.testframework.matchers.CompletableFutureMatcher.willSucceedFast;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
@@ -218,6 +219,16 @@ public class TxManagerTest extends IgniteAbstractTest {
         // TODO: IGNITE-23956 Move this line in the base class.
         // It is necessary to do after each test to prevent OOM in the middle of the test class execution.
         framework().clearInlineMocks();
+    }
+
+    @Test
+    @WithSystemProperty(key = TxManagerImpl.WOUND_WAIT_PROPERTY, value = "true")
+    public void woundedImplicitTransactionCannotCommitOrEnlist() {
+        assertTrue(txManager.requiresCoordinatorEnlistment());
+        InternalTransaction tx = txManager.beginImplicitRw(hybridTimestampTracker);
+        assertTrue(txManager.kill(tx.id()).join());
+        assertThrows(TransactionKilledException.class, () -> tx.enlist(targetReplicationGroupId(1, 0), 1, LOCAL_NODE.name(), 1L));
+        assertThat(tx.commitAsync(), willThrow(TransactionException.class));
     }
 
     @Test

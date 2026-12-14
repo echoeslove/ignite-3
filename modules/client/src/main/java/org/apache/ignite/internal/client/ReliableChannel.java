@@ -908,17 +908,13 @@ public final class ReliableChannel implements AutoCloseable {
 
                     ClusterNode newNode = ch.protocolContext().clusterNode();
 
-                    // There could be multiple holders map to the same serverNodeId if user provide the same
-                    // address multiple times in configuration.
-                    nodeChannelsByName.put(newNode.name(), this);
-
                     var oldServerNode = serverNode;
-                    if (oldServerNode != null && !oldServerNode.id().equals(newNode.id())) {
-                        // New node on the old address.
+                    if (oldServerNode != null && !oldServerNode.name().equals(newNode.name())) {
                         nodeChannelsByName.remove(oldServerNode.name(), this);
                     }
 
                     serverNode = newNode;
+                    nodeChannelsByName.put(newNode.name(), this);
 
                     return ch;
                 });

@@ -20,6 +20,7 @@ package org.apache.ignite.internal.tx.impl;
 import java.util.Comparator;
 import java.util.UUID;
 import org.apache.ignite.internal.tx.DeadlockPreventionPolicy;
+import org.apache.ignite.internal.tx.Waiter;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -67,6 +68,14 @@ public class DeadlockPreventionPolicyImpl implements DeadlockPreventionPolicy {
     @Override
     public long waitTimeout() {
         return waitTimeout;
+    }
+
+    @Override
+    public @Nullable Waiter allowWait(Waiter waiter, Waiter owner) {
+        if (waitTimeout != 0) {
+            return null;
+        }
+        return txIdComparator != null && txIdComparator.compare(waiter.txId(), owner.txId()) < 0 ? null : waiter;
     }
 
     /**

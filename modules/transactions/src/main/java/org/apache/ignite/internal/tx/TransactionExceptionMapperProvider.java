@@ -47,6 +47,9 @@ public class TransactionExceptionMapperProvider implements IgniteExceptionMapper
         mappers.add(unchecked(IncompatibleSchemaAbortException.class,
                 err -> new IncompatibleSchemaException(err.traceId(), err.code(), err.getMessage(), err)));
 
+        mappers.add(unchecked(TransactionKilledException.class,
+                ex -> new TransactionException(ex.traceId(), ex.code(), ex.getMessage(), ex)));
+
         return mappers;
     }
 }

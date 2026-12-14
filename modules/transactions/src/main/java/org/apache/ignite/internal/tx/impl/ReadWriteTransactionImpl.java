@@ -19,8 +19,10 @@ package org.apache.ignite.internal.tx.impl;
 
 import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.apache.ignite.internal.lang.IgniteStringFormatter.format;
+import static org.apache.ignite.internal.tx.TxState.FINISHING;
 import static org.apache.ignite.internal.util.CompletableFutures.nullCompletedFuture;
 import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_ALREADY_FINISHED_ERR;
+import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_COMMIT_ERR;
 import static org.apache.ignite.lang.ErrorGroups.Transactions.TX_ROLLBACK_ERR;
 
@@ -37,7 +39,10 @@ import org.apache.ignite.internal.replicator.TablePartitionId;
 import org.apache.ignite.internal.replicator.ZonePartitionId;
 import org.apache.ignite.internal.tx.PendingTxPartitionEnlistment;
 import org.apache.ignite.internal.tx.TransactionIds;
+import org.apache.ignite.internal.tx.TransactionKilledException;
 import org.apache.ignite.internal.tx.TxManager;
+import org.apache.ignite.internal.tx.TxState;
+import org.apache.ignite.internal.tx.TxStateMeta;
 import org.apache.ignite.tx.TransactionException;
 import org.jetbrains.annotations.Nullable;
 
@@ -63,7 +68,12 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
     /** The future is initialized when this transaction starts committing or rolling back and is finished together with the transaction. */
     private volatile CompletableFuture<Void> finishFuture;
 
-    private boolean killed;
+    /**
+     * {@code True} if a transaction is externally killed.
+     */
+    private volatile boolean killed;
+
+    private volatile CompletableFuture<Void> killFuture;
 
     /**
      * Constructs an explicit read-write transaction.
@@ -123,8 +133,7 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
 
         // No need to wait for lock if commit is in progress.
         if (!enlistPartitionLock.readLock().tryLock()) {
-            failEnlist();
-            assert false; // Not reachable.
+            throw enlistFailedException();
         }
 
         try {
@@ -147,21 +156,30 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
     }
 
     /**
-     * Fails the operation.
+     * Return the exception depending on a transaction state.
+     *
+     * @return The exception.
      */
-    private void failEnlist() {
-        throw new TransactionException(
-                TX_ALREADY_FINISHED_ERR,
-                format("Transaction is already finished [id={}, state={}].", id(), state()));
+    @Override
+    public RuntimeException enlistFailedException() {
+        TxStateMeta meta = txManager.stateMeta(id());
+        return killed ? new TransactionKilledException(id()) : new TransactionException(
+                isRolledBackWithTimeoutExceeded() ? TX_ALREADY_FINISHED_WITH_TIMEOUT_ERR : TX_ALREADY_FINISHED_ERR,
+                format("Transaction is already finished [id={}, state={}].", id(), state()), meta == null ? null : meta.lastException());
     }
 
     /**
      * Checks that this transaction was not finished and will be able to enlist another partition.
      */
     private void checkEnlistPossibility() {
-        if (isFinishingOrFinished()) {
+        if (isFinishingOrFinished() || killed) {
             // This means that the transaction is either in final or FINISHING state.
-            failEnlist();
+            throw enlistFailedException();
+        }
+
+        TxStateMeta meta = txManager.stateMeta(id());
+        if (meta != null && (meta.txState() == FINISHING || TxState.isFinalState(meta.txState()))) {
+            throw enlistFailedException();
         }
     }
 
@@ -199,7 +217,9 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
         assert !(commit && timeoutExceeded) : "Transaction cannot commit with timeout exceeded.";
 
         if (finishFuture != null) {
-            return finishFuture;
+            return commit && killed
+                    ? finishFuture.thenCompose(unused -> failedFuture(new TransactionKilledException(id())))
+                    : finishFuture;
         }
 
         return finishInternal(commit, executionTimestamp, full, true, timeoutExceeded);
@@ -228,14 +248,12 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
             if (finishFuture == null) {
                 if (killed) {
                     if (isComplete) {
-                        finishFuture = nullCompletedFuture();
-
-                        return failedFuture(new TransactionException(
-                                TX_ALREADY_FINISHED_ERR,
-                                format("Transaction is killed [id={}, state={}].", id(), state())
-                        ));
+                        // Rollback is idempotent after cleanup; commit must still reject an aborted transaction.
+                        finishFuture = killFuture;
+                        return commit ? finishFuture.thenCompose(unused -> failedFuture(new TransactionKilledException(id())))
+                                : finishFuture;
                     } else {
-                        return nullCompletedFuture();
+                        return killFuture;
                     }
                 }
 
@@ -249,6 +267,11 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
                         killed = true;
                     }
                 } else {
+                    killed = !isComplete;
+                    if (killed) {
+                        killFuture = new CompletableFuture<>();
+                    }
+
                     CompletableFuture<Void> finishFutureInternal = txManager.finish(
                             observableTsTracker,
                             commitPart,
@@ -262,16 +285,26 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
                     if (isComplete) {
                         finishFuture = finishFutureInternal.handle((unused, throwable) -> null);
                         this.timeoutExceeded = timeoutExceeded;
-                    } else {
-                        killed = true;
                     }
 
+                    if (killed) {
+                        finishFutureInternal.whenComplete((unused, error) -> {
+                            if (error == null) {
+                                killFuture.complete(null);
+                            } else {
+                                killFuture.completeExceptionally(error);
+                            }
+                        });
+                        return killFuture;
+                    }
                     // Return the real future first time.
                     return finishFutureInternal;
                 }
             }
 
-            return finishFuture;
+            return commit && killed
+                    ? finishFuture.thenCompose(unused -> failedFuture(new TransactionKilledException(id())))
+                    : finishFuture;
         } finally {
             enlistPartitionLock.writeLock().unlock();
         }
@@ -301,6 +334,7 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
 
     @Override
     public CompletableFuture<Void> kill() {
+        recordFailure(new TransactionKilledException(id()));
         return finishInternal(false, null, false, false, false);
     }
 
@@ -317,12 +351,29 @@ public class ReadWriteTransactionImpl extends IgniteAbstractTransactionImpl {
     }
 
     /**
-     * Fail the transaction with exception so finishing it is not possible.
+     * Fails the transaction with exception so finishing it is not possible.
      *
      * @param e Fail reason.
      */
     public void fail(TransactionException e) {
+        recordFailure(e);
         // Thread safety is not needed.
         finishFuture = failedFuture(e);
+    }
+
+    /** Preserve the first abort cause without replacing a FINISHING state's shared future. */
+    @Override
+    public void recordFailure(Throwable error) {
+        txManager.updateTxMeta(id(), state -> state == null || state.txState() == FINISHING
+                || TxState.isFinalState(state.txState()) ? state : state.mutate().lastException(error).build());
+    }
+
+    @Override
+    public @Nullable Throwable failureReason() {
+        if (killed) {
+            return new TransactionKilledException(id());
+        }
+        TxStateMeta state = txManager.stateMeta(id());
+        return state == null ? null : state.lastException();
     }
 }

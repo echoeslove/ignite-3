@@ -20,6 +20,7 @@ package org.apache.ignite.internal.replicator.message;
 import org.apache.ignite.internal.replicator.ReplicationGroupId;
 import org.apache.ignite.internal.replicator.TablePartitionId;
 import org.apache.ignite.internal.replicator.ZonePartitionId;
+import org.jetbrains.annotations.Nullable;
 
 /** A class with auxiliary constants and methods for the {@link ReplicaMessageGroup}. */
 public class ReplicaMessageUtils {
@@ -78,5 +79,24 @@ public class ReplicaMessageUtils {
         } else {
             return toZonePartitionIdMessage(messagesFactory, (ZonePartitionId) replicationGroupId);
         }
+    }
+
+    /**
+     * Converts to a network message with null awareness.
+     *
+     * @param messagesFactory Messages factory.
+     * @param zonePartitionId Zone replication group ID for a given partition.
+     * @return New instance of network message.
+     */
+    @Nullable
+    public static ReplicationGroupIdMessage toReplicationGroupIdMessageNullable(
+            ReplicaMessagesFactory messagesFactory,
+            @Nullable ReplicationGroupId zonePartitionId
+    ) {
+        if (zonePartitionId == null) {
+            return null;
+        }
+
+        return toReplicationGroupIdMessage(messagesFactory, zonePartitionId);
     }
 }

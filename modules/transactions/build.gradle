@@ -93,6 +93,7 @@ dependencies {
     integrationTestImplementation testFixtures(project(':ignite-sql-engine'))
     integrationTestImplementation testFixtures(project(':ignite-runner'))
     integrationTestImplementation testFixtures(project(':ignite-catalog'))
+    integrationTestImplementation libs.awaitility
     integrationTestImplementation libs.netty.transport
 
     testFixturesImplementation project(':ignite-configuration')
@@ -105,6 +106,8 @@ dependencies {
     testFixturesImplementation project(':ignite-placement-driver-api')
     testFixturesImplementation project(':ignite-distribution-zones')
     testFixturesImplementation project(':ignite-table')
+    testFixturesImplementation project(':ignite-replicator')
+    testFixturesImplementation project(':ignite-partition-replicator')
     testFixturesImplementation testFixtures(project(':ignite-core'))
 }
 

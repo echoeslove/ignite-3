@@ -104,9 +104,9 @@ class ClientTupleRequestBase {
 
         long[] resIdHolder = {0};
 
-        InternalTransaction tx = txManager == null
-                ? null
-                : readOrStartImplicitTx(in, tsTracker, resources, txManager, txReadOnly, notificationSender, resIdHolder);
+        CompletableFuture<InternalTransaction> txFut = txManager == null
+                ? CompletableFuture.completedFuture(null)
+                : readOrStartImplicitTx(in, tsTracker, resources, txManager, tables, txReadOnly, notificationSender, resIdHolder);
 
         int schemaId = in.unpackInt();
 
@@ -116,14 +116,13 @@ class ClientTupleRequestBase {
         BitSet noValueSet2 = readSecondTuple ? in.unpackBitSet() : null;
         byte[] tupleBytes2 = readSecondTuple ? in.readBinary() : null;
 
-        return readTableAsync(tableId, tables)
+        return txFut.thenCompose(tx -> readTableAsync(tableId, tables)
                 .thenCompose(table -> ClientTableCommon.readSchema(schemaId, table)
                         .thenApply(schema -> {
                             var tuple = readTuple(noValueSet, tupleBytes, keyOnly, schema);
                             var tuple2 = readSecondTuple ? readTuple(noValueSet2, tupleBytes2, keyOnly, schema) : null;
 
                             return new ClientTupleRequestBase(tx, table, tuple, tuple2, resIdHolder[0]);
-                        }));
-
+                        })));
     }
 }

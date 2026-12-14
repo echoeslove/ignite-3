@@ -24,6 +24,7 @@ import static org.apache.ignite.internal.testframework.matchers.CompletableFutur
 import static org.apache.ignite.internal.util.IgniteUtils.closeAll;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Answers.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
@@ -51,6 +52,7 @@ import org.apache.ignite.internal.hlc.HybridClockImpl;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
 import org.apache.ignite.internal.manager.ComponentContext;
 import org.apache.ignite.internal.network.ClusterService;
+import org.apache.ignite.internal.network.DefaultMessagingService;
 import org.apache.ignite.internal.network.StaticNodeFinder;
 import org.apache.ignite.internal.network.utils.ClusterServiceTestUtils;
 import org.apache.ignite.internal.partition.replicator.raft.ZonePartitionRaftListener;
@@ -83,8 +85,11 @@ import org.apache.ignite.raft.jraft.Status;
 import org.apache.ignite.raft.jraft.core.NodeImpl;
 import org.apache.ignite.raft.jraft.core.State;
 import org.apache.ignite.raft.jraft.entity.LogEntry;
+import org.apache.ignite.raft.jraft.rpc.RpcRequests.AppendEntriesRequest;
+import org.apache.ignite.raft.jraft.rpc.RpcRequests.CoalescedHeartbeatRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /** Verifies delayed command admission across real leadership changes and zone state-machine replication. */
@@ -178,6 +183,64 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
                 nodes.stream().map(node -> node.name + ":" + node.raftNode().getNodeState()).collect(Collectors.toList()));
     }
 
+    @Test
+    void staleIdleSyncIsReplicatedAcrossLeaderChangeWithoutLoweringSafeTime() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            HybridClock clock = new HybridClockImpl() {
+                @Override
+                protected long physicalTime() {
+                    return 1_000;
+                }
+            };
+            PartialNode node = new PartialNode("node" + i, BASE_PORT + i, clock);
+            nodes.add(node);
+            node.start();
+        }
+
+        PartialNode originalLeader = leader(nodes.get(0).client);
+        originalLeader.clock.update(new HybridTimestamp(1_121, 3));
+
+        HybridTimestamp initiatorTime = new HybridTimestamp(1_000, 7);
+        originalLeader.client.run(MESSAGES.safeTimeSyncCommand().initiatorTime(initiatorTime).build()).get(20, TimeUnit.SECONDS);
+        HybridTimestamp oldWatermark = originalLeader.safeTime.current();
+        waitForReplication(oldWatermark);
+
+        HybridTimestamp laterTime = new HybridTimestamp(1_122, 0);
+        List<CompletableFuture<Void>> laterReads = nodes.stream()
+                .map(node -> node.safeTime.waitFor(laterTime))
+                .collect(Collectors.toList());
+        List<PartialNode> followers = nodes.stream().filter(node -> node != originalLeader).collect(Collectors.toList());
+        long oldTerm = originalLeader.raftNode().getCurrentTerm();
+        PartialNode nextLeader;
+        // Force an election by dropping the old leader's heartbeats. A planned handoff sends its timestamp in TimeoutNow.
+        originalLeader.messaging().dropMessages((name, message) ->
+                message instanceof AppendEntriesRequest || message instanceof CoalescedHeartbeatRequest);
+        try {
+            assertTrue(waitForCondition(() -> followers.stream().anyMatch(node -> node.raftNode().isLeader()
+                    && node.raftNode().getCurrentTerm() > oldTerm), 20_000));
+            nextLeader = leader(followers.get(0).client);
+        } finally {
+            originalLeader.messaging().stopDroppingMessages();
+        }
+
+        // The retried synchronization has the same initiator timestamp as the command in the preceding term.
+        nextLeader.client.run(MESSAGES.safeTimeSyncCommand().initiatorTime(initiatorTime).build()).get(20, TimeUnit.SECONDS);
+        long syncIndex = nextLeader.raftNode().lastLogIndex();
+        HybridTimestamp staleTime = nextLeader.clock.current();
+        assertTrue(staleTime.compareTo(oldWatermark) < 0);
+        assertTrue(waitForCondition(() -> nodes.stream().allMatch(node -> node.appliedIndex.current() >= syncIndex), 20_000));
+        for (PartialNode node : nodes) {
+            assertTrue(node.raftNode().getNodeState().isActive());
+            assertEquals(oldWatermark, node.safeTime.current());
+        }
+        laterReads.forEach(read -> assertFalse(read.isDone()));
+
+        nextLeader.client.run(MESSAGES.safeTimeSyncCommand().initiatorTime(laterTime).build()).get(20, TimeUnit.SECONDS);
+        assertThat(CompletableFuture.allOf(laterReads.toArray(CompletableFuture[]::new)), willCompleteSuccessfully());
+        log.info("All replicas applied stale idle sync [index={}, oldTerm={}, newTerm={}, watermark={}, staleTime={}]",
+                syncIndex, oldTerm, nextLeader.raftNode().getCurrentTerm(), oldWatermark, staleTime);
+    }
+
     private PartialNode leader(RaftGroupService client) throws Exception {
         String leaderName = client.refreshAndGetLeaderWithTerm().get(20, TimeUnit.SECONDS).leader().consistentId();
         return nodes.stream().filter(node -> node.name.equals(leaderName)).findFirst().orElseThrow();
@@ -227,9 +290,11 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
 
         private final int port;
 
-        private final HybridClock clock = new HybridClockImpl();
+        private final HybridClock clock;
 
         private final SafeTimeValuesTracker safeTime = new SafeTimeValuesTracker(HybridTimestamp.MIN_VALUE);
+
+        private final PendingComparableValuesTracker<Long, Void> appliedIndex = new PendingComparableValuesTracker<>(0L);
 
         private final AtomicInteger processedBatches = new AtomicInteger();
 
@@ -246,8 +311,13 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
         private RaftGroupService client;
 
         PartialNode(String name, int port) {
+            this(name, port, new HybridClockImpl());
+        }
+
+        PartialNode(String name, int port, HybridClock clock) {
             this.name = name;
             this.port = port;
+            this.clock = clock;
         }
 
         void start() throws Exception {
@@ -263,7 +333,7 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
 
             ZonePartitionRaftListener listener = new ZonePartitionRaftListener(
                     GROUP_ID, new TestTxStatePartitionStorage(), mock(TxManager.class), safeTime,
-                    new PendingComparableValuesTracker<>(0L), mock(PartitionsSnapshots.class, RETURNS_DEEP_STUBS), Runnable::run
+                    appliedIndex, mock(PartitionsSnapshots.class, RETURNS_DEEP_STUBS), Runnable::run
             ) {
                 @Override
                 public void onWrite(Iterator<CommandClosure<WriteCommand>> iterator) {
@@ -293,6 +363,10 @@ class ItSafeTimeLeaderChangeTest extends IgniteAbstractTest {
         NodeImpl raftNode() {
             return (NodeImpl) ((JraftServerImpl) raft.server())
                     .raftGroupService(new RaftNodeId(GROUP_ID, new Peer(name))).getRaftNode();
+        }
+
+        DefaultMessagingService messaging() {
+            return (DefaultMessagingService) network.messagingService();
         }
 
         void stop() throws Exception {
