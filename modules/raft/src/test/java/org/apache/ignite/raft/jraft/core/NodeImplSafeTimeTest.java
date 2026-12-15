@@ -37,7 +37,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.ignite.internal.TestHybridClock;
 import org.apache.ignite.internal.hlc.HybridClock;
 import org.apache.ignite.internal.hlc.HybridClockImpl;
 import org.apache.ignite.internal.hlc.HybridTimestamp;
@@ -161,6 +163,66 @@ class NodeImplSafeTimeTest {
 
         assertTrue(first.get().compareTo(timestamp) > 0);
         assertEquals(first.get(), second.get());
+    }
+
+    /**
+     * The csva2aiv Dec 8 case: the new leader's hybrid clock has not moved for 2.5 s, its state machine has not applied the previous
+     * leader's last entry, and the command carries an initiator time at or below that stale clock. Without a wall-clock floor the
+     * stamp is {@code latestTime + 1}, below the safe time the previous term already committed.
+     */
+    @Test
+    void newLeaderWithStaleClockStampsAboveWallClock() throws Exception {
+        long t0 = 1_765_224_121_023L;
+        AtomicLong wallClock = new AtomicLong(t0);
+        HybridClock staleClock = new TestHybridClock(wallClock::get);
+        setFieldValue(node, "clock", staleClock);
+
+        HybridTimestamp lastLocalTime = staleClock.now();
+        // The previous leader, on another node with a correct clock, committed a safe-time sync 6 ms later.
+        HybridTimestamp committedByPreviousLeader = new HybridTimestamp(t0 + 6, 1);
+        // Nothing touches this node's clock for 2.5 s, then it becomes leader and stamps a command.
+        wallClock.set(t0 + 2_500);
+
+        AtomicReference<HybridTimestamp> assigned = new AtomicReference<>();
+        handler.onEvent(task(closure(lastLocalTime, assigned), -1), 0, true);
+
+        assertTrue(lastLocalTime.tick().compareTo(committedByPreviousLeader) < 0, "precondition: latestTime + 1 is a stale stamp");
+        assertEquals(t0 + 2_500, assigned.get().getPhysical());
+        SafeTimeValuesTracker tracker = new SafeTimeValuesTracker(HybridTimestamp.MIN_VALUE);
+        tracker.update(committedByPreviousLeader, null);
+        tracker.update(assigned.get(), null);
+        assertEquals(assigned.get(), tracker.current());
+    }
+
+    /** A command from a primary whose clock runs ahead of this node still gets a stamp above its initiator time. */
+    @Test
+    void initiatorTimeAheadOfWallClockIsStillExceeded() throws Exception {
+        long t0 = 1_765_224_121_023L;
+        HybridClock testClock = new TestHybridClock(() -> t0);
+        setFieldValue(node, "clock", testClock);
+        HybridTimestamp initiatorTime = new HybridTimestamp(t0 + 20_000, 0);
+
+        AtomicReference<HybridTimestamp> assigned = new AtomicReference<>();
+        handler.onEvent(task(closure(initiatorTime, assigned), -1), 0, true);
+
+        assertTrue(assigned.get().compareTo(initiatorTime) > 0);
+        assertTrue(testClock.current().compareTo(assigned.get()) >= 0, "clock must not fall behind the stamp it issued");
+    }
+
+    /** Every stamp exceeds the previous one even when the wall clock steps backwards. */
+    @Test
+    void stampsStayMonotonicWhenWallClockStepsBack() throws Exception {
+        long t0 = 1_765_224_121_023L;
+        AtomicLong wallClock = new AtomicLong(t0);
+        setFieldValue(node, "clock", new TestHybridClock(wallClock::get));
+
+        AtomicReference<HybridTimestamp> first = new AtomicReference<>();
+        handler.onEvent(task(closure(new HybridTimestamp(t0 - 10, 0), first), -1), 0, true);
+        wallClock.set(t0 - 1_000);
+        AtomicReference<HybridTimestamp> second = new AtomicReference<>();
+        handler.onEvent(task(closure(new HybridTimestamp(t0 - 10, 0), second), -1), 1, true);
+
+        assertTrue(second.get().compareTo(first.get()) > 0);
     }
 
     private static TestClosure closure(

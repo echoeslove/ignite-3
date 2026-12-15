@@ -1715,7 +1715,7 @@ public class NodeImpl implements Node, RaftServerService {
 
             if (timestamp != null) {
                 if (safeTs == null) {
-                    safeTs = clock.update(timestamp);
+                    safeTs = stampAtOrAboveWallClock(timestamp);
                 } else if (timestamp.compareTo(safeTs) > 0) {
                     safeTs = clock.update(timestamp);
                 }
@@ -1725,6 +1725,23 @@ public class NodeImpl implements Node, RaftServerService {
         }
 
         return safeTs;
+    }
+
+    /**
+     * Returns the first safe timestamp of a batch: above the command's initiator time and never below this node's wall clock.
+     *
+     * <p>{@link HybridClock#update} returns {@code latestTime + 1} without reading the wall clock whenever the clock is already ahead
+     * of the initiator time. If nothing on this node has moved the clock for a while (a long JVM pause, an idle follower whose state
+     * machine lags behind its log), {@code latestTime} can trail real time by seconds. A node that has just become leader would then
+     * stamp a safe time below the one the previous leader already committed, and every replica fails with "Reordering detected"
+     * when it applies the entry. Reading the wall clock first keeps the stamp above anything the previous leader committed, as long
+     * as the clocks of the two leaders differ by less than the time between the last commit of the old leader and the first stamp
+     * of the new one.
+     */
+    private HybridTimestamp stampAtOrAboveWallClock(HybridTimestamp initiatorTime) {
+        HybridTimestamp wallClockFloor = clock.now();
+
+        return initiatorTime.compareTo(wallClockFloor) < 0 ? wallClockFloor : clock.update(initiatorTime);
     }
 
     /**
